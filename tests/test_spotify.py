@@ -4,6 +4,8 @@ import base64
 import contextlib
 import io
 import json
+import os
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -32,6 +34,63 @@ class SpotifyUrlTests(unittest.TestCase):
         self.assertEqual(spotify.normalize_market('in'), 'IN')
         with self.assertRaises(ConfigError):
             spotify.normalize_market('USA')
+
+
+class SpotifyDownloadCacheTests(unittest.TestCase):
+    def test_only_successful_tracks_are_cached_and_missing_outputs_are_retried(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / 'track.m4a'
+            output.write_bytes(b'audio')
+            cache = spotify.SpotifyDownloadCache(root / 'state' / 'spotify-downloads.json')
+            reference = {
+                'spotify_id': 'spotify-id',
+                'apple_music_id': '123',
+                'title': 'Song',
+                'position': 1,
+            }
+            cache.queue_input('https://music.apple.com/us/song/123', reference)
+            cache.record_batch_results({
+                'succeeded': [{
+                    'index': 1,
+                    'url': 'https://music.apple.com/us/song/123',
+                    'adam_id': '123',
+                    'output': str(output),
+                }],
+                'skipped': [],
+                'failed': [],
+            })
+            cache.save()
+
+            loaded = spotify.SpotifyDownloadCache(cache.path)
+            self.assertEqual(loaded.completed_track('spotify-id')['output'], str(output.resolve()))
+            output.unlink()
+            self.assertIsNone(loaded.completed_track('spotify-id'))
+            loaded.save()
+            self.assertEqual(spotify.SpotifyDownloadCache(cache.path).tracks, {})
+
+    def test_failed_batch_items_are_not_cached(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = spotify.SpotifyDownloadCache(Path(tmp) / 'spotify-downloads.json')
+            cache.queue_input('https://music.apple.com/us/song/123', {
+                'spotify_id': 'spotify-id',
+                'apple_music_id': '123',
+                'title': 'Song',
+                'position': 1,
+            })
+            cache.record_batch_results({
+                'succeeded': [],
+                'skipped': [],
+                'failed': [{
+                    'index': 1,
+                    'url': 'https://music.apple.com/us/song/123',
+                    'adam_id': '123',
+                    'output': '/missing/track.m4a',
+                }],
+            })
+            cache.save()
+            self.assertEqual(cache.tracks, {})
+            self.assertFalse(cache.path.exists())
 
 
 class SpotifyApiTests(unittest.TestCase):
@@ -332,6 +391,96 @@ class SpotifyCliTests(unittest.TestCase):
         )
         result = json.loads(output.getvalue())
         self.assertEqual(result['spotify_playlists'][0]['title'], 'Playlist')
+
+    def test_spotify_cache_skips_downloads_but_imports_new_playlist_tracks_to_current_dir(self):
+        first_track = SpotifyTrack(1, 'spotify-old', 'Old song', ('Artist',), '', 180000)
+        new_track = SpotifyTrack(2, 'spotify-new', 'New song', ('Artist',), '', 180000)
+        first_playlist = SpotifyPlaylist('abcdefghij1234567890', 'Playlist', 1, (first_track,), ())
+        updated_playlist = SpotifyPlaylist(
+            'abcdefghij1234567890', 'Playlist', 2, (first_track, new_track), (),
+        )
+        apple_tracks = {
+            'spotify-old': CatalogTrack(adam_id='111', title='Old song', artist='Artist'),
+            'spotify-new': CatalogTrack(adam_id='222', title='New song', artist='Artist'),
+        }
+        playlist_reads = iter((first_playlist, updated_playlist, updated_playlist))
+        match_calls = []
+        batch_calls = []
+
+        def fake_match(_http, tracks, _storefront, _token):
+            tracks = tuple(tracks)
+            match_calls.append([track.spotify_id for track in tracks])
+            return tuple(TrackMatch(track, apple_tracks[track.spotify_id], 'matched') for track in tracks)
+
+        def fake_batch(_runtime, urls, _quality, out, **_kwargs):
+            batch_calls.append((list(urls), Path(out)))
+            succeeded = []
+            for index, url in enumerate(urls, 1):
+                adam_id = url.rsplit('/', 1)[-1]
+                output = Path(out) / f'{adam_id}.m4a'
+                output.write_bytes(b'audio')
+                succeeded.append({
+                    'index': index,
+                    'url': url,
+                    'adam_id': adam_id,
+                    'title': apple_tracks[
+                        'spotify-old' if adam_id == '111' else 'spotify-new'
+                    ].title,
+                    'output': str(output),
+                    'bytes': 5,
+                })
+            return {
+                'mode': 'batch',
+                'total': len(urls),
+                'succeeded_count': len(succeeded),
+                'skipped_count': 0,
+                'failed_count': 0,
+                'succeeded': succeeded,
+                'skipped': [],
+                'failed': [],
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            previous = Path.cwd()
+            os.chdir(root)
+            try:
+                with patch.dict('os.environ', {
+                    'SPOTIFY_CLIENT_ID': 'client',
+                    'SPOTIFY_CLIENT_SECRET': 'secret',
+                }), patch('hiro.cli.fetch_spotify_access_token', return_value='spotify-token'), \
+                        patch('hiro.cli.find_spotirip_binary', return_value=None), \
+                        patch('hiro.cli.fetch_spotify_playlist', side_effect=lambda *_args: next(playlist_reads)), \
+                        patch('hiro.cli.scrape_developer_token', return_value='apple-token'), \
+                        patch('hiro.cli.match_spotify_tracks', side_effect=fake_match), \
+                        patch.object(Runtime, 'run_batch', fake_batch):
+                    results = []
+                    for _ in range(3):
+                        output = io.StringIO()
+                        with contextlib.redirect_stdout(output):
+                            code = cli.main([
+                                'run',
+                                'https://open.spotify.com/playlist/abcdefghij1234567890',
+                                '--state', str(root / 'state'),
+                                '--skip-precheck',
+                                '--json',
+                            ])
+                        self.assertEqual(code, 0)
+                        results.append(json.loads(output.getvalue()))
+            finally:
+                os.chdir(previous)
+
+        self.assertEqual(match_calls, [['spotify-old'], ['spotify-new']])
+        self.assertEqual([urls for urls, _out in batch_calls], [
+            ['https://music.apple.com/us/song/111'],
+            ['https://music.apple.com/us/song/222'],
+        ])
+        self.assertEqual([out for _urls, out in batch_calls], [Path('.'), Path('.')])
+        self.assertEqual(results[1]['skipped_count'], 1)
+        self.assertEqual(results[1]['succeeded_count'], 1)
+        self.assertEqual(results[1]['spotify_playlists'][0]['cached_skipped_count'], 1)
+        self.assertEqual(results[2]['skipped_count'], 2)
+        self.assertEqual(results[2]['total'], 2)
 
     def test_run_prefers_spotirip_stored_credentials_resolver(self):
         spotify_track = SpotifyTrack(1, 'spotify-id', 'Song', ('Artist',), 'USABC1234567', 180000)

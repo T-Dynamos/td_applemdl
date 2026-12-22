@@ -99,7 +99,7 @@ hiro run --batch-file <batch-file> -o <out-dir>/
 
 ### Spotify 公开歌单
 
-Hiro 会自动识别 Spotify 歌单链接并匹配 Apple Music（优先 ISRC，其次谨慎匹配标题和艺人）。默认情况下，Hiro 通过 `td_spotdl` 歌单导出工具使用 SpotiRip-Lossless 保存的 Spotify 登录信息，默认路径为 `$XDG_DATA_HOME/spotirip-lossless/credentials.json`（或 `~/.local/share/spotirip-lossless/credentials.json`）：
+Hiro 会自动识别 Spotify 歌单链接并匹配 Apple Music（优先 ISRC，其次谨慎匹配标题和艺人）。导入的 Spotify 曲目默认平铺保存到当前目录，可用 `-o <目录>/` 指定其他位置。Hiro 会在 `<state>/spotify-downloads.json` 中缓存已完成的 Spotify 曲目 ID 和输出路径；仅当缓存对应的文件仍存在时才跳过。每次运行都会重新读取歌单，因此新添加的曲目仍会匹配并下载；若已下载文件被删除，则会重新下载。默认情况下，Hiro 通过 `td_spotdl` 歌单导出工具使用 SpotiRip-Lossless 保存的 Spotify 登录信息，默认路径为 `$XDG_DATA_HOME/spotirip-lossless/credentials.json`（或 `~/.local/share/spotirip-lossless/credentials.json`）：
 
 ```bash
 # 请先从 https://github.com/T-Dynamos/td_spotdl 安装支持导出的 td_spotdl。

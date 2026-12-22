@@ -67,6 +67,7 @@ from .runtime import (
 )
 from .session import check_session_online, classify_session_failure, resolve_session_target, summarize_session_file
 from .spotify import (
+    SpotifyDownloadCache,
     fetch_spotify_access_token,
     fetch_spotify_playlist,
     fetch_spotify_playlist_via_resolver,
@@ -817,7 +818,10 @@ def _run_inspect(
         first_link = parse_link(url_list[0]) if not batch_mode and len(url_list) == 1 else None
         default_out = (
             Path('.')
-            if args.out is None and first_link is not None and first_link.kind == 'album'
+            if args.out is None and (
+                (first_link is not None and first_link.kind == 'album')
+                or bool(spotify_playlists)
+            )
             else Path('downloads')
         )
         out_dir = default_out if args.out is None else Path(args.out).expanduser()
@@ -1292,6 +1296,8 @@ def _expand_spotify_playlists(
     runtime: Runtime,
     urls: list[str],
     args,
+    *,
+    download_cache: SpotifyDownloadCache | None = None,
 ) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]]]:
     """Replace Spotify playlist links with conservatively matched Apple song links."""
     if not any(is_spotify_url(url) for url in urls):
@@ -1330,6 +1336,8 @@ def _expand_spotify_playlists(
     for url in urls:
         if not is_spotify_url(url):
             expanded.append(url)
+            if download_cache is not None:
+                download_cache.queue_input(url)
             continue
         if resolver is not None:
             playlist = fetch_spotify_playlist_via_resolver(resolver, credentials_path, url)
@@ -1356,6 +1364,25 @@ def _expand_spotify_playlists(
                 item for item in unavailable_items
                 if item.get('position') in selected_positions
             )
+        cached_skipped_count = 0
+        if download_cache is not None and not getattr(args, 'overwrite', False):
+            pending_tracks: list[SpotifyTrack] = []
+            for track in tracks_to_match:
+                cached = download_cache.completed_track(track.spotify_id)
+                if cached is None:
+                    pending_tracks.append(track)
+                    continue
+                download_cache.cached_skips.append({
+                    'url': url,
+                    'title': track.title or 'Unknown Spotify track',
+                    'spotify_track_id': track.spotify_id,
+                    'spotify_position': track.position,
+                    'adam_id': cached['apple_music_id'],
+                    'output': cached['output'],
+                    'skip_reason': 'already_downloaded_spotify_track',
+                })
+                cached_skipped_count += 1
+            tracks_to_match = tuple(pending_tracks)
         if tracks_to_match and developer_token is None:
             developer_token = scrape_developer_token(runtime.http)
         matches = (
@@ -1363,13 +1390,19 @@ def _expand_spotify_playlists(
             if tracks_to_match and developer_token
             else ()
         )
-        matched_count = 0
+        matched_count = cached_skipped_count
         for match in matches:
             track = match.spotify_track
             if match.apple_track is not None:
-                expanded.append(
-                    f'https://music.apple.com/{market.lower()}/song/{match.apple_track.adam_id}'
-                )
+                apple_url = f'https://music.apple.com/{market.lower()}/song/{match.apple_track.adam_id}'
+                expanded.append(apple_url)
+                if download_cache is not None:
+                    download_cache.queue_input(apple_url, {
+                        'spotify_id': track.spotify_id,
+                        'apple_music_id': match.apple_track.adam_id,
+                        'title': track.title,
+                        'position': track.position,
+                    })
                 matched_count += 1
                 continue
             reason = (
@@ -1410,7 +1443,10 @@ def _expand_spotify_playlists(
             'title': playlist.title,
             'total_items': playlist.total_items,
             'matched_count': matched_count,
-            'unmatched_count': len(matches) - matched_count + len(unavailable_items),
+            'unmatched_count': (
+                len(matches) - (matched_count - cached_skipped_count) + len(unavailable_items)
+            ),
+            'cached_skipped_count': cached_skipped_count,
         })
     return expanded, playlists, failures
 
@@ -1538,26 +1574,37 @@ def _run(args) -> int:
     if getattr(args, 'limit', None) is not None:
         kwargs['track_limit'] = validate_radio_track_limit(args.limit)
 
-    urls, spotify_playlists, spotify_failures = _expand_spotify_playlists(runtime, urls, args)
+    spotify_cache = None
+    if any(is_spotify_url(url) for url in urls) and not (
+        getattr(args, 'list_variants', False) or getattr(args, 'dry_run', False)
+    ):
+        state_dir = Path(getattr(args, 'state', DEFAULT_STATE)).expanduser()
+        spotify_cache = SpotifyDownloadCache(state_dir / 'spotify-downloads.json')
+    urls, spotify_playlists, spotify_failures = _expand_spotify_playlists(
+        runtime, urls, args, download_cache=spotify_cache,
+    )
     has_spotify_playlists = bool(spotify_playlists)
     if not urls:
-        if not spotify_failures:
+        cached_skips = spotify_cache.cached_skips if spotify_cache is not None else []
+        if not spotify_failures and not cached_skips:
             raise PlaylistError('Spotify playlist contains no downloadable songs')
+        if spotify_cache is not None:
+            spotify_cache.save()
         summary = {
             'mode': 'batch',
             'quality': args.quality,
-            'output_dir': args.out or 'downloads',
-            'total': len(spotify_failures),
+            'output_dir': args.out or ('.' if has_spotify_playlists else 'downloads'),
+            'total': len(spotify_failures) + len(cached_skips),
             'succeeded_count': 0,
-            'skipped_count': 0,
+            'skipped_count': len(cached_skips),
             'failed_count': len(spotify_failures),
             'succeeded': [],
-            'skipped': [],
+            'skipped': cached_skips,
             'failed': spotify_failures,
             'spotify_playlists': spotify_playlists,
         }
         emit_action_output(args, summary, _format_run_summary(summary))
-        return 1
+        return 1 if spotify_failures else 0
 
     if getattr(args, 'list_variants', False) or getattr(args, 'dry_run', False):
         return _run_inspect(
@@ -1572,11 +1619,24 @@ def _run(args) -> int:
             extra_failed=spotify_failures,
         )
     if batch_file or len(urls) > 1 or has_spotify_playlists:
-        summary = runtime.run_batch(urls, args.quality, args.out, **kwargs)
+        output_dir = Path('.') if has_spotify_playlists and args.out is None else args.out
+        summary = runtime.run_batch(urls, args.quality, output_dir, **kwargs)
     else:
         summary = runtime.run(urls[0], args.quality, args.out, **kwargs)
     if spotify_playlists and isinstance(summary, dict):
         summary['spotify_playlists'] = spotify_playlists
+        if spotify_cache is not None:
+            spotify_cache.record_batch_results(summary)
+            spotify_cache.save()
+            cached_skips = spotify_cache.cached_skips
+            if cached_skips:
+                existing_skipped = summary.get('skipped')
+                if not isinstance(existing_skipped, list):
+                    existing_skipped = []
+                summary['skipped'] = [*existing_skipped, *cached_skips]
+                summary['skipped_count'] = int(summary.get('skipped_count', 0) or 0) + len(cached_skips)
+                if 'total' in summary:
+                    summary['total'] = int(summary.get('total', 0) or 0) + len(cached_skips)
         if spotify_failures:
             existing_failed = summary.get('failed')
             if not isinstance(existing_failed, list):

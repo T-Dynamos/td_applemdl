@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import unicodedata
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
@@ -54,6 +55,154 @@ class TrackMatch:
     apple_track: CatalogTrack | None
     status: str
     candidate_ids: tuple[str, ...] = ()
+
+
+class SpotifyDownloadCache:
+    """Persist completed Spotify track IDs and correlate them with batch results."""
+
+    _VERSION = 1
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path).expanduser()
+        self.tracks: dict[str, dict[str, str]] = {}
+        self.cached_skips: list[dict[str, object]] = []
+        self._pending_by_url: dict[str, list[dict[str, str | int] | None]] = {}
+        self._dirty = False
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            raw = json.loads(self.path.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            return
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ConfigError('could not read Spotify download cache', path=str(self.path)) from exc
+        if (
+            not isinstance(raw, dict)
+            or type(raw.get('version')) is not int
+            or raw['version'] != self._VERSION
+            or not isinstance(raw.get('tracks'), dict)
+        ):
+            raise ConfigError('Spotify download cache has an unsupported format', path=str(self.path))
+        for spotify_id, record in raw['tracks'].items():
+            if (
+                not isinstance(spotify_id, str)
+                or not spotify_id
+                or not isinstance(record, dict)
+                or not isinstance(record.get('apple_music_id'), str)
+                or not isinstance(record.get('output'), str)
+            ):
+                raise ConfigError('Spotify download cache contains an invalid track entry', path=str(self.path))
+            self.tracks[spotify_id] = {
+                'apple_music_id': record['apple_music_id'],
+                'output': record['output'],
+            }
+
+    def queue_input(self, url: str, reference: dict[str, str | int] | None = None) -> None:
+        """Remember batch input order so outcomes can be tied to Spotify IDs."""
+        self._pending_by_url.setdefault(url, []).append(reference)
+
+    def completed_track(self, spotify_id: str) -> dict[str, str] | None:
+        """Return a cached track only while its output file is still present."""
+        record = self.tracks.get(spotify_id)
+        if record is None:
+            return None
+        output = Path(record['output']).expanduser()
+        try:
+            stat = output.stat()
+        except FileNotFoundError:
+            stat = None
+        except OSError as exc:
+            raise ConfigError(
+                'could not inspect cached Spotify download',
+                spotify_id=spotify_id,
+                path=str(output),
+            ) from exc
+        if stat is None or not output.is_file() or stat.st_size == 0:
+            del self.tracks[spotify_id]
+            self._dirty = True
+            return None
+        return record
+
+    def record_batch_results(self, summary: dict[str, object]) -> None:
+        """Cache successful and already-existing outputs from a batch summary."""
+        outcomes: list[tuple[int, int, str, dict[str, object]]] = []
+        sequence = 0
+        for status in ('succeeded', 'skipped', 'failed'):
+            rows = summary.get(status)
+            if not isinstance(rows, list):
+                continue
+            for item in rows:
+                if not isinstance(item, dict):
+                    continue
+                index = item.get('index')
+                order = index if isinstance(index, int) and not isinstance(index, bool) else 2**31
+                outcomes.append((order, sequence, status, item))
+                sequence += 1
+        outcomes.sort(key=lambda result: (result[0], result[1]))
+        for _, _, status, item in outcomes:
+            url = item.get('url')
+            if not isinstance(url, str):
+                continue
+            pending = self._pending_by_url.get(url)
+            if not pending:
+                continue
+            reference = pending.pop(0)
+            if reference is None or status == 'failed':
+                continue
+            apple_music_id = reference['apple_music_id']
+            if str(item.get('adam_id') or '') != apple_music_id:
+                continue
+            output = item.get('output')
+            if isinstance(output, str):
+                self.record_download(reference, output)
+
+    def record_download(self, reference: dict[str, str | int], output: str) -> None:
+        """Record a completed Spotify-to-Apple track mapping if its file exists."""
+        path = Path(output).expanduser().resolve()
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise ConfigError('could not inspect downloaded Spotify track', path=str(path)) from exc
+        if not path.is_file() or stat.st_size == 0:
+            return
+        spotify_id = str(reference['spotify_id'])
+        self.tracks[spotify_id] = {
+            'apple_music_id': str(reference['apple_music_id']),
+            'output': str(path),
+        }
+        self._dirty = True
+
+    def save(self) -> None:
+        """Atomically persist cache changes."""
+        if not self._dirty:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(
+            {'version': self._VERSION, 'tracks': self.tracks},
+            indent=2,
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        fd, tmp_name = tempfile.mkstemp(
+            prefix='.spotify-downloads-',
+            suffix='.tmp',
+            dir=str(self.path.parent),
+        )
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, self.path)
+        except OSError as exc:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise ConfigError('could not save Spotify download cache', path=str(self.path)) from exc
 
 
 def is_spotify_url(url: str) -> bool:
