@@ -502,7 +502,7 @@ def match_spotify_tracks(
                 continue
             if candidates:
                 matches.append(TrackMatch(
-                    spotify_track, None, 'ambiguous',
+                    spotify_track, candidates[0], 'matched',
                     tuple(candidate.adam_id for candidate in candidates[:5]),
                 ))
                 continue
@@ -516,9 +516,8 @@ def match_spotify_tracks(
         candidates = search_cache[query]
         selected = _choose_candidate(spotify_track, candidates, require_text=True)
         if selected is None:
-            status = 'ambiguous' if _has_ambiguous_candidates(spotify_track, candidates) else 'unmatched'
             matches.append(TrackMatch(
-                spotify_track, None, status,
+                spotify_track, None, 'unmatched',
                 tuple(candidate.adam_id for candidate in candidates[:5]),
             ))
             continue
@@ -590,25 +589,6 @@ def _eligible_candidates(
     return ranked
 
 
-def _has_ambiguous_candidates(spotify_track: SpotifyTrack, candidates: tuple[CatalogTrack, ...]) -> bool:
-    eligible = _eligible_candidates(spotify_track, candidates, require_text=True)
-    return len(eligible) > 1 and _same_confidence(spotify_track, eligible[0], eligible[1])
-
-
-def _same_confidence(
-    spotify_track: SpotifyTrack,
-    first: tuple[tuple[int, int, int], CatalogTrack],
-    second: tuple[tuple[int, int, int], CatalogTrack],
-) -> bool:
-    first_rank, first_track = first
-    second_rank, second_track = second
-    if first_rank[:2] != second_rank[:2]:
-        return False
-    first_distance = _candidate_distance(spotify_track, first_track)
-    second_distance = _candidate_distance(spotify_track, second_track)
-    return first_distance is None or second_distance is None or abs(first_distance - second_distance) < 1000
-
-
 def _choose_candidate(
     spotify_track: SpotifyTrack,
     candidates: tuple[CatalogTrack, ...],
@@ -617,7 +597,5 @@ def _choose_candidate(
 ) -> tuple[str, CatalogTrack] | None:
     eligible = _eligible_candidates(spotify_track, candidates, require_text=require_text)
     if not eligible:
-        return None
-    if len(eligible) > 1 and _same_confidence(spotify_track, eligible[0], eligible[1]):
         return None
     return ('matched', eligible[0][1])

@@ -109,7 +109,7 @@ hiro run "https://open.spotify.com/playlist/<playlist-id>" --spotify-market US -
 
 Set `SPOTIRIP_LOSSLESS_BIN` or `SPOTIRIP_LOSSLESS_CREDENTIALS` to override the helper or credentials path. If the helper is unavailable and no SpotiRip credentials file exists, Hiro can instead use `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` environment variables from a Spotify developer app. Credentials are never saved by Hiro.
 
-`--spotify-market` (or `SPOTIFY_MARKET`) defaults to `US` and selects the Spotify market and Apple Music storefront. Tracks without a confident match, ambiguous results, and unavailable playlist items are reported as failures; matched songs still download through the normal batch flow, so reruns skip completed files and retry failed downloads up to three times. The helper includes request retry handling and pauses between tracks when it performs Spotify downloads directly; Hiro's Apple Music downloads use Hiro's per-track retries.
+`--spotify-market` (or `SPOTIFY_MARKET`) defaults to `US` and selects the Spotify market and Apple Music storefront. When multiple Apple Music candidates match, Hiro selects the top-ranked candidate (exact title/artist match, then closest duration); tracks without a confident match and unavailable playlist items are reported as failures. Matched songs download through the normal batch flow, so reruns skip completed files and retry failed downloads up to three times. The helper includes request retry handling and pauses between tracks when it performs Spotify downloads directly; Hiro's Apple Music downloads use Hiro's per-track retries.
 
 ### Audio Quality
 

@@ -295,17 +295,17 @@ class SpotifyMatchingTests(unittest.TestCase):
         self.assertEqual(matches[0].apple_track.adam_id, '654')
         search_text.assert_called_once()
 
-    def test_reports_ambiguous_matches_instead_of_selecting(self):
+    def test_selects_top_candidate_when_text_matches_are_ambiguous(self):
         track = SpotifyTrack(1, 'spotify-id', 'Song', ('Artist',), '', 180000)
         apple_tracks = (
-            CatalogTrack(adam_id='1', title='Song', artist='Artist', artists=('Artist',), duration_ms=180000),
             CatalogTrack(adam_id='2', title='Song', artist='Artist', artists=('Artist',), duration_ms=180100),
+            CatalogTrack(adam_id='1', title='Song', artist='Artist', artists=('Artist',), duration_ms=180000),
         )
         with patch('hiro.spotify.search_catalog_songs', return_value=apple_tracks):
             matches = spotify.match_spotify_tracks(lambda *_args: None, (track,), 'us', 'dev-token')
-        self.assertEqual(matches[0].status, 'ambiguous')
-        self.assertIsNone(matches[0].apple_track)
-        self.assertEqual(matches[0].candidate_ids, ('1', '2'))
+        self.assertEqual(matches[0].status, 'matched')
+        self.assertEqual(matches[0].apple_track.adam_id, '1')
+        self.assertEqual(matches[0].candidate_ids, ('2', '1'))
 
     def test_reports_unmatched_when_text_does_not_agree(self):
         track = SpotifyTrack(1, 'spotify-id', 'Song', ('Artist',), '', 180000)
@@ -349,7 +349,12 @@ class SpotifyCliTests(unittest.TestCase):
 
     def test_run_auto_expands_spotify_playlist_into_batch_downloads(self):
         spotify_track = SpotifyTrack(1, 'spotify-id', 'Song', ('Artist',), '', 180000)
-        apple_track = CatalogTrack(adam_id='123', title='Song', artist='Artist')
+        slower_candidate = CatalogTrack(
+            adam_id='124', title='Song', artist='Artist', artists=('Artist',), duration_ms=180100,
+        )
+        top_candidate = CatalogTrack(
+            adam_id='123', title='Song', artist='Artist', artists=('Artist',), duration_ms=180000,
+        )
         playlist = SpotifyPlaylist('abcdefghij1234567890', 'Playlist', 1, (spotify_track,), ())
         summary = {
             'mode': 'batch',
@@ -374,8 +379,8 @@ class SpotifyCliTests(unittest.TestCase):
                 patch('hiro.cli.find_spotirip_binary', return_value=None), \
                 patch('hiro.cli.fetch_spotify_playlist', return_value=playlist), \
                 patch('hiro.cli.scrape_developer_token', return_value='apple-token'), \
-                patch('hiro.cli.match_spotify_tracks', return_value=(
-                    TrackMatch(spotify_track, apple_track, 'matched'),
+                patch('hiro.spotify.search_catalog_songs', return_value=(
+                    slower_candidate, top_candidate,
                 )), patch.object(Runtime, 'run_batch', fake_batch), \
                 contextlib.redirect_stdout(io.StringIO()) as output:
             code = cli.main([

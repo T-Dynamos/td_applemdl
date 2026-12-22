@@ -108,7 +108,7 @@ hiro run "https://open.spotify.com/playlist/<playlist-id>" --spotify-market US -
 
 可通过 `SPOTIRIP_LOSSLESS_BIN` 或 `SPOTIRIP_LOSSLESS_CREDENTIALS` 覆盖工具路径或凭据路径。若没有该工具且默认凭据文件不存在，也可通过环境变量 `SPOTIFY_CLIENT_ID` 和 `SPOTIFY_CLIENT_SECRET` 使用 Spotify 开发者应用凭据；Hiro 不会保存凭据。
 
-`--spotify-market`（或 `SPOTIFY_MARKET`）默认值为 `US`，同时指定 Spotify 市场和 Apple Music storefront。未匹配、存在歧义或不可用的曲目会列为失败；其余曲目仍通过常规批量流程下载，因此重新运行会跳过已完成文件并最多重试失败下载三次。helper 在直接下载 Spotify 曲目时会重试请求并在曲目间暂停；Hiro 导入歌单后的 Apple Music 下载使用 Hiro 的曲目级重试。
+`--spotify-market`（或 `SPOTIFY_MARKET`）默认值为 `US`，同时指定 Spotify 市场和 Apple Music storefront。若有多个 Apple Music 候选，Hiro 会优先选择排名最高的结果（先匹配标题和艺人，再比较时长）；未匹配及不可用的曲目仍会列为失败。匹配成功的曲目通过常规批量流程下载，因此重新运行会跳过已完成文件并最多重试失败下载三次。helper 在直接下载 Spotify 曲目时会重试请求并在曲目间暂停；Hiro 导入歌单后的 Apple Music 下载使用 Hiro 的曲目级重试。
 
 ### 音质选项
 
