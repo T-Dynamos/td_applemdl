@@ -100,14 +100,24 @@ hiro run --batch-file <batch-file> -o <out-dir>/
 
 ### Spotify Public Playlists
 
-Hiro detects Spotify playlist URLs and imports their songs, then matches them against Apple Music (ISRC first, title and artist as a conservative fallback). Imported Spotify tracks save flat in the current directory by default; pass `-o <dir>/` to choose another destination. Hiro caches completed Spotify track IDs and output paths in `<state>/spotify-downloads.json`, skipping cached tracks only while their output files still exist. The playlist is checked again on every run, so newly added tracks are matched and downloaded; removed output files are retried. By default, Hiro uses the Spotify login stored by SpotiRip-Lossless at `$XDG_DATA_HOME/spotirip-lossless/credentials.json` (or `~/.local/share/spotirip-lossless/credentials.json`) through its `td_spotdl` playlist-export helper:
+Hiro detects Spotify playlist URLs and imports their songs, then matches them against Apple Music (ISRC first, title and artist as a conservative fallback). Imported Spotify tracks save flat in the current directory by default; pass `-o <dir>/` to choose another destination. Hiro caches completed Spotify track IDs and output paths in `<state>/spotify-downloads.json`, skipping cached tracks only while their output files still exist. The playlist is checked again on every run, so newly added tracks are matched and downloaded; removed output files are retried.
 
+Spotify playlist import uses [`td_spotdl`](https://github.com/T-Dynamos/td_spotdl), the companion helper maintained with this project. Install and sign in to it once before using Spotify links with Hiro:
 ```bash
-# Install the export-capable td_spotdl helper from https://github.com/T-Dynamos/td_spotdl.
+# Install td_spotdl (requires Go 1.27+, CGo, and ffmpeg).
+git clone https://github.com/T-Dynamos/td_spotdl.git
+cd td_spotdl
+./scripts/install.sh
+td_spotdl --init-config
+
+# First export opens Spotify's device sign-in flow if credentials aren't saved yet.
+td_spotdl --export-playlist "https://open.spotify.com/playlist/<playlist-id>" > /dev/null
+
+# Run the playlist through Hiro; downloads go to the current directory by default.
 hiro run "https://open.spotify.com/playlist/<playlist-id>" --spotify-market US --save-playlist
 ```
 
-Set `SPOTIRIP_LOSSLESS_BIN` or `SPOTIRIP_LOSSLESS_CREDENTIALS` to override the helper or credentials path. If the helper is unavailable and no SpotiRip credentials file exists, Hiro can instead use `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` environment variables from a Spotify developer app. Credentials are never saved by Hiro.
+`td_spotdl` saves the Spotify session at `$XDG_DATA_HOME/spotirip-lossless/credentials.json` (or `~/.local/share/spotirip-lossless/credentials.json`) and Hiro reads it through the helper; Hiro does not read or save Spotify credentials itself. Set `SPOTIRIP_LOSSLESS_BIN` or `SPOTIRIP_LOSSLESS_CREDENTIALS` to override the helper or credentials path. If you prefer not to use `td_spotdl`, Hiro can use `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` from a Spotify developer app instead.
 
 `--spotify-market` (or `SPOTIFY_MARKET`) defaults to `US` and selects the Spotify market and Apple Music storefront. When multiple Apple Music candidates match, Hiro selects the top-ranked candidate (exact title/artist match, then closest duration); tracks without a confident match and unavailable playlist items are reported as failures. Matched songs download through the normal batch flow, so reruns skip completed files and retry failed downloads up to three times. The helper includes request retry handling and pauses between tracks when it performs Spotify downloads directly; Hiro's Apple Music downloads use Hiro's per-track retries.
 

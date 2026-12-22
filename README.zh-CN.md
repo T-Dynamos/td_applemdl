@@ -99,14 +99,24 @@ hiro run --batch-file <batch-file> -o <out-dir>/
 
 ### Spotify 公开歌单
 
-Hiro 会自动识别 Spotify 歌单链接并匹配 Apple Music（优先 ISRC，其次谨慎匹配标题和艺人）。导入的 Spotify 曲目默认平铺保存到当前目录，可用 `-o <目录>/` 指定其他位置。Hiro 会在 `<state>/spotify-downloads.json` 中缓存已完成的 Spotify 曲目 ID 和输出路径；仅当缓存对应的文件仍存在时才跳过。每次运行都会重新读取歌单，因此新添加的曲目仍会匹配并下载；若已下载文件被删除，则会重新下载。默认情况下，Hiro 通过 `td_spotdl` 歌单导出工具使用 SpotiRip-Lossless 保存的 Spotify 登录信息，默认路径为 `$XDG_DATA_HOME/spotirip-lossless/credentials.json`（或 `~/.local/share/spotirip-lossless/credentials.json`）：
+Hiro 会自动识别 Spotify 歌单链接并匹配 Apple Music（优先 ISRC，其次谨慎匹配标题和艺人）。导入的 Spotify 曲目默认平铺保存到当前目录，可用 `-o <目录>/` 指定其他位置。Hiro 会在 `<state>/spotify-downloads.json` 中缓存已完成的 Spotify 曲目 ID 和输出路径；仅当缓存对应的文件仍存在时才跳过。每次运行都会重新读取歌单，因此新添加的曲目仍会匹配并下载；若已下载文件被删除，则会重新下载。
 
+Spotify 歌单导入使用本项目配套的 [`td_spotdl`](https://github.com/T-Dynamos/td_spotdl) 辅助工具。使用 Spotify 链接前，请先安装并登录一次：
 ```bash
-# 请先从 https://github.com/T-Dynamos/td_spotdl 安装支持导出的 td_spotdl。
+# 安装 td_spotdl（需要 Go 1.27+、CGo 和 ffmpeg）。
+git clone https://github.com/T-Dynamos/td_spotdl.git
+cd td_spotdl
+./scripts/install.sh
+td_spotdl --init-config
+
+# 首次导出时，如尚无凭据，会启动 Spotify 设备登录流程。
+td_spotdl --export-playlist "https://open.spotify.com/playlist/<playlist-id>" > /dev/null
+
+# 通过 Hiro 导入并下载歌单；默认保存到当前目录。
 hiro run "https://open.spotify.com/playlist/<playlist-id>" --spotify-market US --save-playlist
 ```
 
-可通过 `SPOTIRIP_LOSSLESS_BIN` 或 `SPOTIRIP_LOSSLESS_CREDENTIALS` 覆盖工具路径或凭据路径。若没有该工具且默认凭据文件不存在，也可通过环境变量 `SPOTIFY_CLIENT_ID` 和 `SPOTIFY_CLIENT_SECRET` 使用 Spotify 开发者应用凭据；Hiro 不会保存凭据。
+`td_spotdl` 将 Spotify 会话保存至 `$XDG_DATA_HOME/spotirip-lossless/credentials.json`（或 `~/.local/share/spotirip-lossless/credentials.json`），Hiro 通过该工具读取；Hiro 本身不会读取或保存 Spotify 凭据。可通过 `SPOTIRIP_LOSSLESS_BIN` 或 `SPOTIRIP_LOSSLESS_CREDENTIALS` 覆盖工具路径或凭据路径。若不使用 `td_spotdl`，也可通过 Spotify 开发者应用的 `SPOTIFY_CLIENT_ID` 和 `SPOTIFY_CLIENT_SECRET` 环境变量使用 Hiro。
 
 `--spotify-market`（或 `SPOTIFY_MARKET`）默认值为 `US`，同时指定 Spotify 市场和 Apple Music storefront。若有多个 Apple Music 候选，Hiro 会优先选择排名最高的结果（先匹配标题和艺人，再比较时长）；未匹配及不可用的曲目仍会列为失败。匹配成功的曲目通过常规批量流程下载，因此重新运行会跳过已完成文件并最多重试失败下载三次。helper 在直接下载 Spotify 曲目时会重试请求并在曲目间暂停；Hiro 导入歌单后的 Apple Music 下载使用 Hiro 的曲目级重试。
 
