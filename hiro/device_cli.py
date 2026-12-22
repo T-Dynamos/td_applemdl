@@ -323,7 +323,7 @@ def _make_two_factor_callback(spec: str | None):
     return lambda: input("Two-factor code: ").strip()
 
 def _add_remote_slot_arguments(parser: argparse.ArgumentParser, *, state_default: str) -> None:
-    parser.add_argument("--state", default=state_default, help="Device state directory (default: state).")
+    parser.add_argument("--state", default=state_default, help=f"Device state directory (default: {state_default}).")
     parser.add_argument("--store-state", default=None, help="Optional store device directory (device.json for AMD/SAP).")
     parser.add_argument("--session", default=None, help="Saved session.json path (default: <state>/session.json).")
     parser.add_argument("--email", default=None, help="Optional account email for fresh in-memory direct sign-in.")

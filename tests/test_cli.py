@@ -15,7 +15,7 @@ from hiro.runtime import Runtime
 class CliStoreStateTests(unittest.TestCase):
     def test_login_parser_defaults(self):
         args = cli.build_parser().parse_args(['login', '--email', 'user@example.com'])
-        self.assertEqual(args.state, 'state')
+        self.assertEqual(args.state, str(cli.DEFAULT_STATE))
         self.assertIsNone(args.store_state)
         self.assertFalse(hasattr(args, 'use_pet'))
         self.assertFalse(hasattr(args, 'platform'))
@@ -48,9 +48,10 @@ class CliStoreStateTests(unittest.TestCase):
     def test_run_parser_defaults_and_store_state(self):
         parser = cli.build_parser()
         args_default = parser.parse_args(['run', 'https://music.example/song/1'])
-        self.assertEqual(args_default.state, 'state')
+        self.assertEqual(args_default.state, str(cli.DEFAULT_STATE))
         self.assertIsNone(args_default.store_state)
         self.assertEqual(args_default.source, 'subplayback')
+        self.assertEqual(args_default.spotify_market, 'US')
 
         args_explicit = parser.parse_args([
             'run', 'https://music.example/song/1',
@@ -60,6 +61,18 @@ class CliStoreStateTests(unittest.TestCase):
         self.assertEqual(args_explicit.state, 'acct')
         self.assertEqual(args_explicit.store_state, 'store_dir')
         self.assertEqual(args_explicit.source, 'enhanced-hls')
+
+        args_spotify = parser.parse_args([
+            'run', 'https://open.spotify.com/playlist/abcdefghij1234567890',
+            '--spotify-market', 'IN',
+        ])
+        self.assertEqual(args_spotify.spotify_market, 'IN')
+
+    def test_default_state_path_uses_xdg_data_home_or_linux_default(self):
+        with patch.dict('os.environ', {'XDG_DATA_HOME': '/tmp/hiro-data'}):
+            self.assertEqual(cli._default_state_path(), Path('/tmp/hiro-data/hiro/state'))
+        with patch.dict('os.environ', {'XDG_DATA_HOME': ''}):
+            self.assertEqual(cli._default_state_path(), Path.home() / '.local/share/hiro/state')
     def test_login_forwards_default_store_state(self):
         captured = {}
 

@@ -39,6 +39,7 @@ AMP_ARTIST_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/artists/%(resource_i
 AMP_ARTIST_ALBUMS_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/artists/%(resource_id)s/albums'
 AMP_ARTIST_SONGS_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/artists/%(resource_id)s/songs'
 AMP_ISRC_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/songs'
+AMP_SEARCH_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/search'
 DEFAULT_ARTWORK_SIZE = 5000
 DEFAULT_ARTWORK_FORMAT = 'jpg'
 ARTWORK_FORMATS: tuple[str, ...] = ('jpg', 'png')
@@ -1518,6 +1519,43 @@ def search_isrc(http, resource_id: str, storefront: str, developer_token: str, *
         tracks=tuple(tracks),
         source='amp-isrc',
     )
+
+
+def search_catalog_songs(
+    http,
+    term: str,
+    storefront: str,
+    developer_token: str,
+    *,
+    limit: int = 25,
+) -> tuple[CatalogTrack, ...]:
+    """Search Apple Music's catalog for songs matching a free-text query."""
+    sf = storefront_country_code(storefront)
+    query = urlencode({'term': term, 'types': 'songs', 'limit': str(limit)})
+    url = AMP_SEARCH_URL % {'storefront': sf} + '?' + query
+    headers = {
+        'Authorization': 'Bearer ' + developer_token,
+        'Origin': AMP_WEB,
+        'Accept': 'application/json',
+    }
+    response = http(url, b'', headers, 'GET')
+    if response.status != 200:
+        raise PlaylistError('amp song search HTTP %d' % response.status, kind='search')
+    try:
+        doc = _json(response.body)
+    except Exception as exc:
+        raise PlaylistError('amp song search returned invalid JSON', kind='search') from exc
+    results = _as_dict(_as_dict(doc.get('results') if isinstance(doc, dict) else None).get('songs'))
+    entries = _as_list(results.get('data'))
+    tracks: list[CatalogTrack] = []
+    seen: set[str] = set()
+    for entry in entries:
+        parsed = _parse_amp_track_entry(entry) if isinstance(entry, dict) else None
+        if parsed is not None and parsed.adam_id not in seen:
+            seen.add(parsed.adam_id)
+            tracks.append(parsed)
+    return tuple(tracks)
+
 
 def fetch_itunes_lookup_tracks(http, album_id: str, storefront: str = 'us') -> CatalogCollection:
     """Fallback public album track lookup via the unauthenticated lookup API."""

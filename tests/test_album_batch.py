@@ -5,6 +5,7 @@ import contextlib
 import datetime
 import io
 import json
+import os
 import plistlib
 import tempfile
 import unittest
@@ -111,7 +112,7 @@ def _make_store_session_dict(profile: DeviceProfile) -> dict:
 
 
 class BatchMockWorld:
-    def __init__(self, *, fail_adam_ids=None, amp_fail=False):
+    def __init__(self, *, fail_adam_ids=None, fail_attempts=None, amp_fail=False):
         self.init_bytes = build_init()
         self.segment = build_segment([bytes((i * 7) & 0xFF for i in range(48))], CONTENT_KEY)
         self.media = '\n'.join([
@@ -126,8 +127,10 @@ class BatchMockWorld:
             'v.m3u8',
         ])
         self.fail_adam_ids = set(fail_adam_ids or ())
+        self.fail_attempts = dict(fail_attempts or {})
         self.amp_fail = amp_fail
         self.requests: list[tuple[str, str]] = []
+        self.dispatch_attempts: dict[str, int] = {}
         self.dev_token_fetches = 0
         self.cert_fetches = 0
 
@@ -214,7 +217,10 @@ class BatchMockWorld:
         if url.endswith('/subPlaybackDispatch'):
             req_doc = plistlib.loads(body)
             adam_id = str(req_doc.get('salableAdamId'))
-            if adam_id in self.fail_adam_ids:
+            self.dispatch_attempts[adam_id] = self.dispatch_attempts.get(adam_id, 0) + 1
+            if adam_id in self.fail_adam_ids or self.fail_attempts.get(adam_id, 0) > 0:
+                if self.fail_attempts.get(adam_id, 0) > 0:
+                    self.fail_attempts[adam_id] -= 1
                 return FakeResponse(200, plistlib.dumps({'failureType': '3077', 'customerMessage': 'unavailable'}))
             doc = {
                 'status': 0,
@@ -399,6 +405,88 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
             self.assertEqual(world.cert_fetches, 1)
 
     @with_fixed_spc(SPCK, SEED)
+    def test_run_album_without_output_saves_flat_in_current_directory(self) -> None:
+        world = BatchMockWorld()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            previous = os.getcwd()
+            os.chdir(root)
+            try:
+                rt = self._make_runtime(root, world)
+                summary = rt.run(
+                    'https://music.apple.com/jp/album/demo/9000',
+                    'alac',
+                    None,
+                )
+            finally:
+                os.chdir(previous)
+            self.assertEqual(Path(summary['output_dir']), Path('.'))
+            self.assertEqual(
+                [Path(item['output']).parent for item in summary['succeeded']],
+                [Path('.'), Path('.'), Path('.')],
+            )
+
+    @with_fixed_spc(SPCK, SEED)
+    def test_run_album_skips_existing_tracks_unless_overwrite_is_set(self) -> None:
+        world = BatchMockWorld()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rt = self._make_runtime(root, world)
+            out_dir = root / 'album_out'
+            out_dir.mkdir()
+            existing = out_dir / '1-01 Track One.m4a'
+            existing.write_bytes(b'keep existing audio')
+
+            summary = rt.run(
+                'https://music.apple.com/jp/album/demo/9000',
+                'alac',
+                str(out_dir),
+            )
+
+            self.assertEqual(summary['succeeded_count'], 2)
+            self.assertEqual(summary['skipped_count'], 1)
+            self.assertEqual(summary['failed_count'], 0)
+            self.assertEqual(existing.read_bytes(), b'keep existing audio')
+            dispatches = [url for _, url in world.requests if url.endswith('/subPlaybackDispatch')]
+            self.assertEqual(len(dispatches), 2)
+
+            overwritten = rt.run(
+                'https://music.apple.com/jp/album/demo/9000',
+                'alac',
+                str(out_dir),
+                overwrite=True,
+            )
+            self.assertEqual(overwritten['succeeded_count'], 3)
+            self.assertEqual(overwritten['skipped_count'], 0)
+            self.assertEqual(overwritten['failed_count'], 0)
+            self.assertNotEqual(existing.read_bytes(), b'keep existing audio')
+
+    def test_run_skips_existing_resolved_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            existing = root / 'track [ALAC].m4a'
+            existing.write_bytes(b'keep existing audio')
+            runtime = object.__new__(Runtime)
+
+            def fake_execute(_runtime, _ctx, **kwargs):
+                resolved = kwargs['target_resolver']('ALAC', '16-bit 44.1kHz', None)
+                return {'output': str(resolved), 'verification': {}}
+
+            with patch.object(Runtime, '_execute_single_track', fake_execute):
+                result = runtime._execute_track_with_fallback(
+                    {},
+                    quality='alac',
+                    quality_priority=(),
+                    target=root,
+                    target_resolver=lambda *_args: existing,
+                    skip_existing=True,
+                )
+
+            self.assertTrue(result['skipped'])
+            self.assertEqual(result['output'], str(existing))
+            self.assertEqual(existing.read_bytes(), b'keep existing audio')
+
+    @with_fixed_spc(SPCK, SEED)
     def test_run_album_with_tracks_subset(self) -> None:
         world = BatchMockWorld()
         with tempfile.TemporaryDirectory() as tmp:
@@ -477,18 +565,59 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
             )
             self.assertEqual(summary['total'], 3)
             self.assertEqual(summary['succeeded_count'], 1)
-            self.assertEqual(summary['failed_count'], 2)
+            self.assertEqual(summary['skipped_count'], 1)
+            self.assertEqual(summary['failed_count'], 1)
             self.assertEqual([x['adam_id'] for x in summary['succeeded']], ['1003'])
-            self.assertEqual([x['adam_id'] for x in summary['failed']], ['1001', '1002'])
+            self.assertEqual([x['adam_id'] for x in summary['skipped']], ['1001'])
+            self.assertEqual([x['adam_id'] for x in summary['failed']], ['1002'])
             self.assertEqual((out_dir / '1-01 Track One.m4a').read_bytes(), sentinel)
 
+            first_dispatches = [
+                url for _, url in world.requests if url.endswith('/subPlaybackDispatch')
+            ]
+            self.assertEqual(len(first_dispatches), 4)
+            self.assertEqual(world.dispatch_attempts['1002'], 3)
+            world.fail_adam_ids.clear()
             summary2 = rt.run(
+                'https://music.apple.com/jp/album/demo/9000',
+                'alac', str(out_dir),
+            )
+            self.assertEqual(summary2['succeeded_count'], 1)
+            self.assertEqual(summary2['skipped_count'], 2)
+            self.assertEqual(summary2['failed_count'], 0)
+            self.assertEqual([x['adam_id'] for x in summary2['succeeded']], ['1002'])
+            self.assertEqual([x['adam_id'] for x in summary2['skipped']], ['1001', '1003'])
+            self.assertTrue((out_dir / '1-02 Track Two.m4a').is_file())
+            all_dispatches = [
+                url for _, url in world.requests if url.endswith('/subPlaybackDispatch')
+            ]
+            self.assertEqual(len(all_dispatches) - len(first_dispatches), 1)
+
+            overwritten = rt.run(
                 'https://music.apple.com/jp/album/demo/9000',
                 'alac', str(out_dir), overwrite=True,
             )
-            self.assertEqual(summary2['succeeded_count'], 2)
-            self.assertEqual(summary2['failed_count'], 1)
+            self.assertEqual(overwritten['succeeded_count'], 3)
+            self.assertEqual(overwritten['skipped_count'], 0)
+            self.assertEqual(overwritten['failed_count'], 0)
             self.assertNotEqual((out_dir / '1-01 Track One.m4a').read_bytes(), sentinel)
+
+    @with_fixed_spc(SPCK, SEED)
+    def test_batch_retries_transient_track_failure_until_success(self) -> None:
+        world = BatchMockWorld(fail_attempts={'1002': 2})
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rt = self._make_runtime(root, world)
+            with patch('hiro.runtime.time.sleep'):
+                summary = rt.run(
+                    'https://music.apple.com/jp/album/demo/9000',
+                    'alac', str(root / 'retry'),
+                )
+
+            self.assertEqual(summary['succeeded_count'], 3)
+            self.assertEqual(summary['failed_count'], 0)
+            self.assertEqual(world.dispatch_attempts['1002'], 3)
+            self.assertTrue((root / 'retry' / '1-02 Track Two.m4a').is_file())
 
     @with_fixed_spc(SPCK, SEED)
     def test_run_batch_mixed_urls_and_invalid_entry_continues(self) -> None:

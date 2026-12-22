@@ -165,6 +165,7 @@ from .urls import (
 )
 
 
+_TRACK_DOWNLOAD_ATTEMPTS = 3
 _DEFAULT_FETCH_MEDIA_PLAYLIST = fetch_media_playlist
 
 _CLOCK_AUTH_HOSTS = frozenset({
@@ -377,6 +378,15 @@ class _PrefetchedTrackStream:
     variant: Any = None
     variant_url: str = ''
     sbsync_packet: bytes | None = None
+
+
+class _SkipExistingOutput(Exception):
+    def __init__(self, path: Path):
+        self.path = path
+
+
+def _output_already_exists(path: Path) -> bool:
+    return path.is_symlink() or (path.exists() and not path.is_dir())
 
 
 @dataclass
@@ -1499,9 +1509,27 @@ class Runtime:
         quality: str,
         quality_priority,
         prefetched: _PrefetchedTrackStream | None = None,
+        skip_existing: bool = False,
         **kwargs,
     ):
         """Execute a single track, falling back through the validated quality-priority chain."""
+        overwrite = bool(kwargs.get('overwrite', False))
+        if skip_existing and not overwrite:
+            target = kwargs.get('target')
+            if isinstance(target, (Path, str)) and _output_already_exists(Path(target)):
+                _log.info('skip: output already exists ({})', target)
+                return {'skipped': True, 'output': str(target), 'skip_reason': 'already_exists'}
+            target_resolver = kwargs.get('target_resolver')
+            if target_resolver is not None:
+                def _resolve_and_skip_existing(
+                    codec_tag, quality_tag, track=None, resolver=target_resolver,
+                ):
+                    resolved = Path(resolver(codec_tag, quality_tag, track))
+                    if _output_already_exists(resolved):
+                        raise _SkipExistingOutput(resolved)
+                    return resolved
+
+                kwargs['target_resolver'] = _resolve_and_skip_existing
         candidates = _quality_candidates(quality, quality_priority)
         start_index = 0
         if (
@@ -1520,24 +1548,68 @@ class Runtime:
         else:
             prefetched = None
         last_error: PlaylistError | None = None
+        target_resolver = kwargs.get('target_resolver')
+        if target_resolver is not None:
+            resolved_targets: dict[tuple[str, str, str | None], Path] = {}
+
+            def _resolve_target_once(codec_tag, quality_tag, track=None):
+                key = (codec_tag, quality_tag, getattr(track, 'adam_id', None))
+                if key not in resolved_targets:
+                    resolved_targets[key] = Path(target_resolver(codec_tag, quality_tag, track))
+                return resolved_targets[key]
+
+            kwargs['target_resolver'] = _resolve_target_once
         for index in range(start_index, len(candidates)):
             candidate = candidates[index]
-            try:
-                result = self._execute_single_track(
-                    ctx,
-                    quality=candidate,
-                    prefetched=prefetched if index == start_index else None,
-                    **kwargs,
-                )
-            except PlaylistError as exc:
-                last_error = exc
-                if index + 1 < len(candidates) and 'quality' in getattr(exc, 'detail', {}):
-                    _log.warning(
-                        'quality {} unavailable ({}); falling back to {}',
-                        candidate, exc, candidates[index + 1],
+            result = None
+            quality_unavailable = False
+            for attempt in range(1, _TRACK_DOWNLOAD_ATTEMPTS + 1):
+                attempt_kwargs = kwargs if attempt == 1 else {**kwargs, 'overwrite': True}
+                try:
+                    result = self._execute_single_track(
+                        ctx,
+                        quality=candidate,
+                        prefetched=prefetched if index == start_index else None,
+                        **attempt_kwargs,
                     )
+                except _SkipExistingOutput as exc:
+                    _log.info('skip: output already exists ({})', exc.path)
+                    return {
+                        'skipped': True,
+                        'output': str(exc.path),
+                        'skip_reason': 'already_exists',
+                    }
+                except PlaylistError as exc:
+                    last_error = exc
+                    if index + 1 < len(candidates) and 'quality' in getattr(exc, 'detail', {}):
+                        _log.warning(
+                            'quality {} unavailable ({}); falling back to {}',
+                            candidate, exc, candidates[index + 1],
+                        )
+                        quality_unavailable = True
+                        break
+                    if attempt == _TRACK_DOWNLOAD_ATTEMPTS or isinstance(exc, (ConfigError, LinkError)):
+                        raise
+                    _log.warning(
+                        'track download attempt {}/{} failed (id={}): {}; retrying',
+                        attempt, _TRACK_DOWNLOAD_ATTEMPTS, kwargs.get('adam_id'), exc,
+                    )
+                    time.sleep(attempt)
                     continue
-                raise
+                except Exception as exc:
+                    if attempt == _TRACK_DOWNLOAD_ATTEMPTS or isinstance(exc, (ConfigError, LinkError)):
+                        raise
+                    _log.warning(
+                        'track download attempt {}/{} failed (id={}): {}; retrying',
+                        attempt, _TRACK_DOWNLOAD_ATTEMPTS, kwargs.get('adam_id'), exc,
+                    )
+                    time.sleep(attempt)
+                    continue
+                break
+            if quality_unavailable:
+                continue
+            if result is None:
+                continue
             warning = lossless_mismatch_warning(
                 candidate,
                 ((result.get('verification') or {}).get('actual') or {}).get('codec'),
@@ -2710,6 +2782,7 @@ class Runtime:
             store_state=None, source: str = 'subplayback',
             session_path=None, cert_path=None,
             tracks: str | None = None, overwrite: bool = False,
+            skip_existing: bool = True,
             name_template: str | None = None,
             playlist_name_template: str | None = None,
             dir_template: str | None = None,
@@ -2839,7 +2912,8 @@ class Runtime:
         if _is_collection_link(link):
             if tracks is not None:
                 parse_track_selection(tracks)
-            out_dir = _resolve_batch_output_dir(out)
+            default_out = Path('.') if out is None and link.kind == 'album' else Path('downloads')
+            out_dir = _resolve_batch_output_dir(out, default=default_out)
             _log.info(
                 'link: kind={} id={} quality={} source={} (collection)',
                 link.kind,
@@ -2889,6 +2963,8 @@ class Runtime:
             )
             succeeded: list[dict] = []
             failed: list[dict] = []
+            skipped: list[dict] = []
+            completed: list[dict] = []
             used_names: set[str] = set()
             playlist_cover = None
             if is_playlist_collection and selected and not needs_stream_tags:
@@ -3035,6 +3111,7 @@ class Runtime:
                         result = self._execute_track_with_fallback(
                             ctx, link=track_link, adam_id=track.adam_id,
                             quality=quality, quality_priority=ctx.get('quality_priority', ()),
+                            skip_existing=skip_existing,
                             target=target,
                             overwrite=overwrite, track_meta=track,
                             embed_metadata=embed_metadata,
@@ -3046,6 +3123,14 @@ class Runtime:
                             target_resolver=resolver,
                             prefetched=prefetched_streams.get(pos),
                         )
+                        if result.get('skipped'):
+                            return 'skip', {
+                                'index': pos,
+                                'adam_id': track.adam_id,
+                                'title': track.title,
+                                'output': result['output'],
+                                'skip_reason': result.get('skip_reason', 'already_exists'),
+                            }
                         return 'ok', {
                             'index': pos,
                             'adam_id': track.adam_id,
@@ -3082,12 +3167,19 @@ class Runtime:
                     list(zip(selected, targets)), _run_collection_item,
                     song_concurrency=song_concurrency, lease=lease, ordered_targets=needs_stream_tags,
                 ):
-                    (succeeded if state == 'ok' else failed).append(payload)
+                    if state == 'ok':
+                        succeeded.append(payload)
+                        completed.append(payload)
+                    elif state == 'skip':
+                        skipped.append(payload)
+                        completed.append(payload)
+                    else:
+                        failed.append(payload)
             finally:
                 lease_summary = self._stop_lease(ctx)
-            if needs_stream_tags and succeeded:
+            if needs_stream_tags and completed:
                 written_dirs = list(dict.fromkeys(
-                    Path(item['output']).parent for item in succeeded if item.get('output')
+                    Path(item['output']).parent for item in completed if item.get('output')
                 ))
                 if len(written_dirs) == 1:
                     summary_dir = written_dirs[0]
@@ -3099,11 +3191,12 @@ class Runtime:
                         )
                         if cover_written and playlist_cover is None:
                             playlist_cover = cover_written
-            playlist_path = _write_batch_playlist(summary_dir, succeeded, ctx)
+            playlist_path = _write_batch_playlist(summary_dir, completed, ctx)
             _log.info(
-                'batch done: {}/{} succeeded, {} failed (dir={})',
+                'batch done: {}/{} succeeded, {} skipped, {} failed (dir={})',
                 len(succeeded),
                 len(selected),
+                len(skipped),
                 len(failed),
                 summary_dir,
             )
@@ -3121,8 +3214,10 @@ class Runtime:
                 'output_dir': str(summary_dir),
                 'total': len(selected),
                 'succeeded_count': len(succeeded),
+                'skipped_count': len(skipped),
                 'failed_count': len(failed),
                 'succeeded': succeeded,
+                'skipped': skipped,
                 'failed': failed,
                 'concurrency': concurrency,
                 'song_concurrency': 1 if lease else song_concurrency,
@@ -3159,7 +3254,11 @@ class Runtime:
         )
         single_resolver: Callable[[str, str, CatalogTrack | None], Path] | None = None
         if single_needs_stream_tags:
-            target = Path('downloads') if out is None else Path(str(out)).expanduser()
+            target = (
+                Path('downloads')
+                if out is None and link.kind in ('music-video', 'music-videos')
+                else Path('.') if out is None else Path(str(out)).expanduser()
+            )
 
             def _resolve_single_target(
                 codec_tag: str,
@@ -3199,6 +3298,7 @@ class Runtime:
             result = self._execute_track_with_fallback(
                 ctx, link=link, adam_id=adam_id, quality=quality,
                 quality_priority=ctx.get('quality_priority', ()),
+                skip_existing=skip_existing,
                 target=target, overwrite=overwrite,
                 track_meta=single_meta,
                 embed_metadata=embed_metadata,
@@ -3948,6 +4048,7 @@ class Runtime:
                   source: str = 'subplayback', session_path=None,
                   cert_path=None, tracks: str | None = None,
                   overwrite: bool = False, name_template: str | None = None,
+                  skip_existing: bool = True,
                   playlist_name_template: str | None = None,
                   dir_template: str | None = None,
                   playlist_dir_template: str | None = None,
@@ -4039,6 +4140,8 @@ class Runtime:
 
         succeeded: list[dict] = []
         failed: list[dict] = []
+        skipped: list[dict] = []
+        completed: list[dict] = []
         collections: list[dict] = []
         queue: list[tuple[StoreLink, str, CatalogTrack | None, str]] = []
         queue_dirs: list[Path] = []
@@ -4323,6 +4426,7 @@ class Runtime:
                     result = self._execute_track_with_fallback(
                         ctx, link=track_link, adam_id=adam_id,
                         quality=quality, quality_priority=ctx.get('quality_priority', ()),
+                        skip_existing=skip_existing,
                         target=target,
                         overwrite=overwrite, track_meta=track_meta,
                         embed_metadata=embed_metadata,
@@ -4334,6 +4438,15 @@ class Runtime:
                         target_resolver=resolver,
                         prefetched=batch_prefetched.get(pos),
                     )
+                    if result.get('skipped'):
+                        return 'skip', {
+                            'index': pos,
+                            'url': track_link.url,
+                            'adam_id': adam_id,
+                            'title': title,
+                            'output': result['output'],
+                            'skip_reason': result.get('skip_reason', 'already_exists'),
+                        }
                     return 'ok', {
                         'index': pos,
                         'url': track_link.url,
@@ -4366,12 +4479,19 @@ class Runtime:
                 queue, _run_queue_item, song_concurrency=song_concurrency, lease=lease,
                 ordered_targets=batch_needs_stream_tags,
             ):
-                (succeeded if state == 'ok' else failed).append(payload)
+                if state == 'ok':
+                    succeeded.append(payload)
+                    completed.append(payload)
+                elif state == 'skip':
+                    skipped.append(payload)
+                    completed.append(payload)
+                else:
+                    failed.append(payload)
             if batch_needs_stream_tags and playlist_collections:
                 for col_idx, col_obj in playlist_collections.items():
                     col_dirs = list(dict.fromkeys(
                         Path(item['output']).parent
-                        for item in succeeded
+                        for item in completed
                         if item.get('output')
                         and 1 <= int(item.get('index') or 0) <= len(queue_collection_indices)
                         and queue_collection_indices[int(item['index']) - 1] == col_idx
@@ -4451,6 +4571,7 @@ class Runtime:
                         entry = dict(item)
                         entry.setdefault('url', station_link.url)
                         succeeded.append(entry)
+                        completed.append(entry)
                     for item in station_res.get('failed') or []:
                         entry = dict(item)
                         entry.setdefault('url', station_link.url)
@@ -4458,7 +4579,7 @@ class Runtime:
                 else:
                     raw_keys = station_res.get('key_uris')
                     first_key = raw_keys[0] if isinstance(raw_keys, list) and raw_keys else None
-                    succeeded.append({
+                    entry = {
                         'index': len(succeeded) + len(failed) + 1,
                         'url': station_link.url,
                         'adam_id': station_res.get('station_id') or station_link.resource_id,
@@ -4472,7 +4593,9 @@ class Runtime:
                         'lyrics_status': None,
                         'faststart': station_res.get('faststart'),
                         'station_type': station_res.get('station_type'),
-                    })
+                    }
+                    succeeded.append(entry)
+                    completed.append(entry)
             except Exception as exc:
                 _log.error('station failed (id={}): {}', station_link.resource_id, exc)
                 failed.append({
@@ -4485,13 +4608,14 @@ class Runtime:
 
         if ctx.get('precheck') is None and station_prechecks:
             ctx['precheck'] = _summarize_station_prechecks(station_prechecks)
-        total_items = len(succeeded) + len(failed)
+        total_items = len(succeeded) + len(skipped) + len(failed)
 
-        playlist_path = _write_batch_playlist(out_dir, succeeded, ctx)
+        playlist_path = _write_batch_playlist(out_dir, completed, ctx)
         _log.info(
-            'batch done: {}/{} succeeded, {} failed (dir={})',
+            'batch done: {}/{} succeeded, {} skipped, {} failed (dir={})',
             len(succeeded),
             total_items,
+            len(skipped),
             len(failed),
             out_dir,
         )
@@ -4505,8 +4629,10 @@ class Runtime:
             'output_dir': str(out_dir),
             'total': total_items,
             'succeeded_count': len(succeeded),
+            'skipped_count': len(skipped),
             'failed_count': len(failed),
             'succeeded': succeeded,
+            'skipped': skipped,
             'failed': failed,
             'concurrency': concurrency,
             'song_concurrency': 1 if lease else song_concurrency,
@@ -5169,7 +5295,8 @@ def _resolve_single_output(
         return base
 
     if out is None:
-        base = _apply_single_subdir(Path('downloads'))
+        default_base = Path('downloads') if kind in ('music-video', 'music-videos') else Path('.')
+        base = _apply_single_subdir(default_base)
         return base / _track_filename(
             adam_id, kind, track=track, name_template=name_template, codec=codec, quality=quality,
             explicit_tag=explicit_tag, clean_tag=clean_tag, apple_master_tag=apple_master_tag,
@@ -5187,8 +5314,8 @@ def _resolve_single_output(
     return path
 
 
-def _resolve_batch_output_dir(out: str | None) -> Path:
-    target = Path('downloads') if out is None else Path(out).expanduser()
+def _resolve_batch_output_dir(out: str | None, *, default: Path = Path('downloads')) -> Path:
+    target = default if out is None else Path(out).expanduser()
     if target.exists() and not target.is_dir():
         raise ConfigError(
             'output path for album/playlist/batch download must be a directory',
@@ -5227,7 +5354,9 @@ def _effective_dir_template(
             return DEFAULT_PLAYLIST_DIR_TEMPLATE
         return None
     if collection_kind in ('album', 'artist'):
-        return DEFAULT_DIR_TEMPLATE if dir_template is None else dir_template
+        if dir_template is not None:
+            return dir_template
+        return None if collection_kind == 'album' else DEFAULT_DIR_TEMPLATE
     if collection_kind in ('song', 'songs', 'isrc') and dir_template is not None:
         return dir_template
     return None
@@ -5296,6 +5425,8 @@ def _track_output_dir(
         playlist_name=playlist_name,
     )
     if template is None:
+        if collection_kind in ('album', 'artist') and disc_dir_template:
+            return _append_disc_subdir(base, track, disc_dir_template)
         return base
     if collection_kind == 'playlist':
         name = format_dir_name(

@@ -1,6 +1,6 @@
-# Hiro
+# td_applemdl (Hiro)
 
-[![CI](https://github.com/SyngUp/Hiro/actions/workflows/ci.yml/badge.svg)](https://github.com/SyngUp/Hiro/actions/workflows/ci.yml)
+[![CI](https://github.com/T-Dynamos/td_applemdl/actions/workflows/ci.yml/badge.svg)](https://github.com/T-Dynamos/td_applemdl/actions/workflows/ci.yml)
 
 English | [简体中文](README.zh-CN.md)
 
@@ -19,13 +19,15 @@ The project is named after [Hiro Shinosawa (篠澤広)](https://bangumi.tv/chara
 - **Complete metadata and lyrics**: standard tags (title, artist, album, track number, and more), embedded cover artwork, synchronized lyrics, and optional cover/lyrics sidecar files (`--save-sidecars`).
 - **Streaming-friendly output**: M4A files are faststart-optimized by default and play in mainstream local media players.
 - **Batch ergonomics**: configurable codec fallback chains (`--quality-priority`), catalog metadata pre-warming with in-flight de-duplication, and `.m3u8` playlist export (`--save-playlist`).
+- **Convenient defaults and retries**: single tracks and albums save flat in the current directory by default; existing files are skipped, and failed track downloads are attempted up to three times.
+- **Spotify playlist import**: Spotify playlist links are matched to Apple Music tracks and downloaded through the normal batch flow.
 
 ## Installation
 
 Python 3.11 or later is required.
 
 ```bash
-pip install git+https://github.com/SyngUp/Hiro.git
+pip install git+https://github.com/T-Dynamos/td_applemdl.git
 ```
 
 `pip` resolves and installs all required dependencies automatically. Verify the installation and local environment with:
@@ -39,7 +41,7 @@ hiro doctor
 
 ## Quick Start
 
-First-time use consists of three steps: initialize a device identity, sign in, and download media. All examples use the default state directory `state/` (override with `--state`).
+First-time use consists of three steps: initialize a device identity, sign in, and download media. State defaults to `${XDG_DATA_HOME:-~/.local/share}/hiro/state` (override with `--state`).
 
 1. **Initialize a device identity**
 
@@ -47,7 +49,7 @@ First-time use consists of three steps: initialize a device identity, sign in, a
    hiro device new --username <email>
    ```
 
-   This creates local device identity files in the default state directory `state/`. The same state directory can be reused for the account indefinitely; there is no need to recreate it.
+   This creates local device identity files in the default state directory. The same state directory can be reused for the account indefinitely; there is no need to recreate it.
 
    > **Note:** Each account can associate only a limited number of devices. If you later encounter a device-slot-limit error, see [Device Slot Management](#device-slot-management).
 
@@ -59,7 +61,7 @@ First-time use consists of three steps: initialize a device identity, sign in, a
 
    - The password is entered interactively by default; alternatively, use `--password-file <password-file>` to read it from a text file containing a single line.
    - The first sign-in on a new device usually requires two-factor authentication. Enter the 6-digit code received on a trusted device when prompted; for automation, supply the code via `--two-factor file:<code-file>` or `--two-factor cmd:<command>`.
-   - On success, the session is saved to `state/session.json` (customize with `--session-out <path>`). Subsequent downloads reuse this session automatically without signing in again.
+   - On success, the session is saved to `<state>/session.json` (customize with `--session-out <path>`). Subsequent downloads reuse this session automatically without signing in again.
 
 3. **Download media**
 
@@ -73,7 +75,7 @@ First-time use consists of three steps: initialize a device identity, sign in, a
 
 ### Albums and Playlists
 
-To download an entire album or playlist, specify an output directory. Default album file naming is `{disc}-{track:02d} {title}`; without `-o`, albums/artists go to `downloads/<album_artist>/<album>/`. Playlists default to `downloads/playlists/<playlist name>/` with naming `{playlist_index:02d}. {artist} - {title}` (the 1-based position within the playlist); single links stay flat under `downloads/`:
+Single tracks and albums without `-o` are saved flat in the current directory. To download an entire playlist, specify an output directory. Default album file naming is `{disc}-{track:02d} {title}`. Artist collections default to `downloads/<album_artist>/<album>/`. Playlists default to `downloads/playlists/<playlist name>/` with naming `{playlist_index:02d}. {artist} - {title}` (the 1-based position within the playlist):
 
 ```bash
 # Download a full album into a directory
@@ -83,7 +85,7 @@ hiro run "https://music.apple.com/us/album/example-album/1440000000" -o <out-dir
 hiro run "<URL>" -o <out-dir>/ --tracks 1,3,5-7
 ```
 
-If individual tracks fail during a batch, the remaining tracks continue; a summary of successes and failures is reported at the end.
+Existing output files are skipped automatically; pass `--overwrite` to replace them. Each track download is attempted up to three times; if it still fails during a batch, the remaining tracks continue and the final summary reports successes, skips, and failures. R-running the same command skips completed files and retries failed tracks.
 
 ### Multiple Links and Manifest Files
 
@@ -95,6 +97,19 @@ hiro run "<URL1>" "<URL2>" "<URL3>" -o <out-dir>/
 # Read links from a manifest file
 hiro run --batch-file <batch-file> -o <out-dir>/
 ```
+
+### Spotify Public Playlists
+
+Hiro detects Spotify playlist URLs and imports their songs, then matches them against Apple Music (ISRC first, title and artist as a conservative fallback). By default, Hiro uses the Spotify login stored by SpotiRip-Lossless at `$XDG_DATA_HOME/spotirip-lossless/credentials.json` (or `~/.local/share/spotirip-lossless/credentials.json`) through its `td_spotdl` playlist-export helper:
+
+```bash
+# Install the export-capable td_spotdl helper from https://github.com/T-Dynamos/td_spotdl.
+hiro run "https://open.spotify.com/playlist/<playlist-id>" --spotify-market US --save-playlist
+```
+
+Set `SPOTIRIP_LOSSLESS_BIN` or `SPOTIRIP_LOSSLESS_CREDENTIALS` to override the helper or credentials path. If the helper is unavailable and no SpotiRip credentials file exists, Hiro can instead use `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` environment variables from a Spotify developer app. Credentials are never saved by Hiro.
+
+`--spotify-market` (or `SPOTIFY_MARKET`) defaults to `US` and selects the Spotify market and Apple Music storefront. Tracks without a confident match, ambiguous results, and unavailable playlist items are reported as failures; matched songs still download through the normal batch flow, so reruns skip completed files and retry failed downloads up to three times. The helper includes request retry handling and pauses between tracks when it performs Spotify downloads directly; Hiro's Apple Music downloads use Hiro's per-track retries.
 
 ### Audio Quality
 
@@ -157,7 +172,7 @@ Video radio episodes/streams that publish an HLS `SUBTITLES` rendition also save
 
 ### Output Naming and Metadata
 
-For batch or directory output, customize file naming with `--name-template` (default: `{disc}-{track:02d} {title}`). Available fields include `artist`, `title`, `album`, `album_artist`, `track`, `disc`, `year`, `adam_id`, `codec` (e.g. `ALAC`, `Atmos`, `AAC`), `quality` (e.g. `24-bit 96kHz`, `16-bit 44.1kHz`, `256kbps`), and `tag` (combined Apple Digital Master / Explicit / Clean badges such as `[M] [E]`, `[E]`, `[C]`, customizable via `--explicit-tag`, `--clean-tag`, `--apple-master-tag`). Playlist downloads instead use `--playlist-name-template` (default: `{playlist_index:02d}. {artist} - {title}`, where `playlist_index` is the 1-based track position and `playlist`/`playlist_artist` are also available) unless `--name-template` is given explicitly. Customize the album/artist directory layout with `--dir-template` (default: `{album_artist}/{album}`, also supporting album-level `{codec}`, `{quality}`, and `{tag}` so tracks with mixed bit depths, sample rates, or ratings stay in one folder); playlists are stored under `downloads/playlists/<playlist name>/` and single links stay flat under `downloads/`.
+For batch or directory output, customize file naming with `--name-template` (default: `{disc}-{track:02d} {title}`). Available fields include `artist`, `title`, `album`, `album_artist`, `track`, `disc`, `year`, `adam_id`, `codec` (e.g. `ALAC`, `Atmos`, `AAC`), `quality` (e.g. `24-bit 96kHz`, `16-bit 44.1kHz`, `256kbps`), and `tag` (combined Apple Digital Master / Explicit / Clean badges such as `[M] [E]`, `[E]`, `[C]`, customizable via `--explicit-tag`, `--clean-tag`, `--apple-master-tag`). Playlist downloads instead use `--playlist-name-template` (default: `{playlist_index:02d}. {artist} - {title}`, where `playlist_index` is the 1-based track position and `playlist`/`playlist_artist` are also available) unless `--name-template` is given explicitly. Albums download flat by default; `--dir-template` can optionally add album folders and customize artist layouts (artists default to `{album_artist}/{album}`). Templates also support album-level `{codec}`, `{quality}`, and `{tag}` so tracks with mixed bit depths, sample rates, or ratings stay grouped together. Playlists are stored under `downloads/playlists/<playlist name>/`; single tracks and albums are saved flat in the current directory unless a configured or command-line output path is supplied.
 
 ```bash
 hiro run "<URL>" -o <out-dir>/ --name-template "{track:02d} - {title}"
@@ -212,14 +227,14 @@ hiro run "<URL>" -o <out-dir>/ --dry-run
 
 | Option | Description |
 |---|---|
-| `-o, --out <path>` | Output file for a single track, or output directory for albums/playlists/batches (default directory: `downloads`) |
-| `--dir-template <tmpl>` | Subdirectory template for album/artist/single-track directory output (default: `{album_artist}/{album}`) |
+| `-o, --out <path>` | Output file for a single track, or output directory for albums/playlists/batches (single tracks and albums default to the current directory; playlists and batches to `downloads`) |
+| `--dir-template <tmpl>` | Optional subdirectory template for album output; artists default to `{album_artist}/{album}` |
 | `--playlist-dir-template <tmpl>` | Independent subdirectory template for playlists (default: `playlists/{playlist}`) |
 | `--disc-dir-template <tmpl>` | Optional multi-disc subfolder template when `disc_total > 1` (e.g. `CD{disc}`, `Disc {disc}`) |
 | `--name-template <tmpl>` | Filename template for album/artist/single-track output (default: `{disc}-{track:02d} {title}`) |
 | `--playlist-name-template <tmpl>` | Filename template for playlist tracks (default: `{playlist_index:02d}. {artist} - {title}`) |
 | `--explicit-tag <text>` / `--clean-tag <text>` / `--apple-master-tag <text>` | Customize `{tag}` badges for Explicit (`[E]`), Clean (`[C]`), and Apple Digital Master (`[M]`); pass `""` to disable any badge |
-| `--overwrite` | Overwrite existing output files (refused by default) |
+| `--overwrite` | Replace existing output files (existing files are skipped by default) |
 | `--concurrency <N>` | Segment download concurrency, `1`–`8` (default: `4`) |
 | `--song-concurrency <N>` | Concurrent tracks for a single collection URL or a multi-URL batch, `1`–`8` (default: `4`). Use `1` for serial downloads. `--lease` always runs tracks serially. Ctrl+C stops scheduling new tracks and waits for active tracks to finish. |
 | `--no-alac-repair` | Skip the automatic ALAC damaged-frame scan, repair, and `----:com.apple.iTunes:AlacBroken` diagnostic tag applied to damaged lossless tracks |
@@ -236,7 +251,7 @@ Copy [`hiro.toml.example`](hiro.toml.example) to `hiro.toml` in the working dire
 
 ```toml
 [defaults]
-state = "state"
+# Omit state to use ${XDG_DATA_HOME:-~/.local/share}/hiro/state, or set a custom path.
 out = "downloads"
 
 [run]
@@ -336,7 +351,7 @@ hiro doctor --net --proxy http://127.0.0.1:7890
 - **TLS certificate errors during requests or downloads**: see [Network Configuration](#network-configuration); run `hiro doctor --net` to isolate connectivity or certificate issues, and specify a root certificate with `--cacert <ca-bundle>` as needed.
 - **Session expired**: run `hiro login` again to refresh the local session, or add `--relogin --email <email> --password-file <password-file>` to `hiro run` / `hiro radio` for automatic re-authentication.
 - **Some tracks fail in a batch**: a batch is not interrupted by individual track failures; per-track status is summarized at the end. Add `-v` to inspect detailed logs for a specific track.
-- **Output file already exists**: existing files are never overwritten by default to prevent accidental data loss; add `--overwrite` to confirm replacement.
+- **Output file already exists**: `hiro run` skips existing media outputs by default; add `--overwrite` to replace them.
 
 ## Command Reference
 

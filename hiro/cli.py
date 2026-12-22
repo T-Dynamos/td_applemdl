@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -65,6 +66,18 @@ from .runtime import (
     _unique_batch_target,
 )
 from .session import check_session_online, classify_session_failure, resolve_session_target, summarize_session_file
+from .spotify import (
+    fetch_spotify_access_token,
+    fetch_spotify_playlist,
+    fetch_spotify_playlist_via_resolver,
+    find_spotirip_binary,
+    is_spotify_url,
+    match_spotify_tracks,
+    normalize_market,
+    spotirip_credentials_path,
+    spotify_playlist_id,
+)
+from .tokens import scrape_developer_token
 from .live import dispatch_classic_assets, dispatch_hls_playlist_url
 from .subplayback import (
     dispatch_document,
@@ -101,7 +114,18 @@ from .urls import (
     validate_video_quality,
 )
 
-DEFAULT_STATE = Path('state')
+
+def _default_state_path() -> Path:
+    """Return Hiro's per-user state directory using the XDG data-home convention."""
+    data_home = os.environ.get('XDG_DATA_HOME', '')
+    if data_home and Path(data_home).is_absolute():
+        base = Path(data_home).expanduser()
+    else:
+        base = Path.home() / '.local' / 'share'
+    return base / 'hiro' / 'state'
+
+
+DEFAULT_STATE = _default_state_path()
 _log = get_logger('cli')
 
 
@@ -154,15 +178,23 @@ def _format_login_summary(result: dict[str, Any]) -> str:
 
 
 def _format_run_summary(summary: dict[str, Any]) -> str:
+    if summary.get("skipped") is True:
+        return f"run: skipped existing output ({summary.get('output', '')})"
     if summary.get("mode") == "batch":
         total = int(summary.get("total", 0) or 0)
         succ = int(summary.get("succeeded_count", 0) or 0)
+        skipped = int(summary.get("skipped_count", 0) or 0)
         fail = int(summary.get("failed_count", 0) or 0)
         out_dir = str(summary.get("output_dir") or "")
         quality = str(summary.get("quality") or "")
         succ_items = [item for item in (summary.get("succeeded") or ()) if isinstance(item, dict)]
+        skipped_items = [item for item in (summary.get("skipped") or ()) if isinstance(item, dict)]
         failed_items = [item for item in (summary.get("failed") or ()) if isinstance(item, dict)]
-        parts = [f"{succ}/{total} succeeded, {fail} failed"]
+        count_summary = f"{succ}/{total} succeeded"
+        if skipped:
+            count_summary += f", {skipped} skipped"
+        count_summary += f", {fail} failed"
+        parts = [count_summary]
         if out_dir:
             parts.append(f"dir={out_dir}")
         if quality:
@@ -186,6 +218,11 @@ def _format_run_summary(summary: dict[str, Any]) -> str:
             lines.append(f"  failed: {ident}: {err}")
         if len(failed_items) > 5:
             lines.append(f"  ... and {len(failed_items) - 5} more failed")
+        for item in skipped_items[:5]:
+            ident = item.get("title") or item.get("adam_id") or item.get("url") or "unknown"
+            lines.append(f"  skipped: {ident}: output already exists ({item.get('output', '')})")
+        if len(skipped_items) > 5:
+            lines.append(f"  ... and {len(skipped_items) - 5} more skipped")
         return "\n".join(lines)
 
     if summary.get("mode") == "radio":
@@ -432,7 +469,8 @@ def _plan_single_output_path(
         return base
 
     if out is None:
-        base = _apply_single_subdir(Path('downloads'))
+        default_base = Path('downloads') if kind in ('music-video', 'music-videos') else Path('.')
+        base = _apply_single_subdir(default_base)
         return base / _track_filename(
             adam_id, kind, track=track, name_template=name_template, codec=codec, quality=quality,
             explicit_tag=explicit_tag, clean_tag=clean_tag, apple_master_tag=apple_master_tag,
@@ -565,6 +603,8 @@ def _run_inspect(
     store_state: str,
     kwargs: dict,
     list_variants: bool,
+    spotify_playlists: list[dict[str, Any]] | None = None,
+    extra_failed: list[dict[str, Any]] | None = None,
 ) -> int:
     """Execute `hiro run --dry-run` or `--list-variants` without media segment or key downloads."""
     quality = validate_quality(args.quality)
@@ -637,7 +677,7 @@ def _run_inspect(
             print_json(radio_summary)
             return 0
 
-    failed: list[dict] = []
+    failed: list[dict] = list(extra_failed or ())
     collections: list[dict] = []
     queue: list[tuple[StoreLink, str, CatalogTrack | None, str]] = []
     queue_kinds: list[str] = []
@@ -774,7 +814,13 @@ def _run_inspect(
 
     out_dir: Path | None = None
     if not list_variants and is_collection_or_batch:
-        out_dir = Path('downloads') if args.out is None else Path(args.out).expanduser()
+        first_link = parse_link(url_list[0]) if not batch_mode and len(url_list) == 1 else None
+        default_out = (
+            Path('.')
+            if args.out is None and first_link is not None and first_link.kind == 'album'
+            else Path('downloads')
+        )
+        out_dir = default_out if args.out is None else Path(args.out).expanduser()
         if out_dir.exists() and not out_dir.is_dir():
             raise ConfigError(
                 'output path for album/playlist/batch download must be a directory',
@@ -1196,6 +1242,7 @@ def _run_inspect(
 
     if ctx.get('precheck') is None and station_prechecks:
         ctx['precheck'] = _summarize_station_prechecks(station_prechecks)
+    spotify_summary = {'spotify_playlists': spotify_playlists} if spotify_playlists else {}
     if list_variants:
         summary = {
             'mode': 'list-variants',
@@ -1210,6 +1257,7 @@ def _run_inspect(
             'precheck': ctx.get('precheck'),
             'control_requests': ctx['control_requests'],
             'media_request_count': ctx['stats']['media_request_count'],
+            **spotify_summary,
         }
     else:
         summary_out_dir = out_dir
@@ -1234,9 +1282,137 @@ def _run_inspect(
             'precheck': ctx.get('precheck'),
             'control_requests': ctx['control_requests'],
             'media_request_count': ctx['stats']['media_request_count'],
+            **spotify_summary,
         }
     print_json(summary)
     return 1 if failed else 0
+
+
+def _expand_spotify_playlists(
+    runtime: Runtime,
+    urls: list[str],
+    args,
+) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Replace Spotify playlist links with conservatively matched Apple song links."""
+    if not any(is_spotify_url(url) for url in urls):
+        return urls, [], []
+
+    for url in urls:
+        if is_spotify_url(url):
+            spotify_playlist_id(url)
+    market = normalize_market(getattr(args, 'spotify_market', 'US'))
+    resolver = find_spotirip_binary()
+    credentials_path = spotirip_credentials_path()
+    access_token: str | None = None
+
+    def http(url, body, headers, method='GET'):
+        return runtime.http.request(method, url, body=body, headers=headers)
+
+    if resolver is None:
+        client_id = os.environ.get('SPOTIFY_CLIENT_ID', '')
+        client_secret = os.environ.get('SPOTIFY_CLIENT_SECRET', '')
+        if not client_id.strip() or not client_secret.strip():
+            if credentials_path.is_file():
+                raise ConfigError(
+                    'SpotiRip-Lossless credentials were found, but its td_spotdl resolver is not available; '
+                    'set SPOTIRIP_LOSSLESS_BIN to the installed resolver'
+                )
+            raise ConfigError(
+                'Spotify playlist import requires td_spotdl with stored credentials, or '
+                'SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET environment variables'
+            )
+        access_token = fetch_spotify_access_token(http, client_id, client_secret)
+    expanded: list[str] = []
+    playlists: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
+    developer_token: str | None = None
+
+    for url in urls:
+        if not is_spotify_url(url):
+            expanded.append(url)
+            continue
+        if resolver is not None:
+            playlist = fetch_spotify_playlist_via_resolver(resolver, credentials_path, url)
+        elif access_token is not None:
+            playlist = fetch_spotify_playlist(http, url, access_token, market)
+        else:
+            raise ConfigError('Spotify playlist resolver is not configured')
+        tracks_to_match = playlist.tracks
+        unavailable_items = playlist.unavailable
+        tracks_spec = getattr(args, 'tracks', None)
+        if tracks_spec is not None:
+            selected_positions = parse_track_selection(tracks_spec)
+            if not any(position <= playlist.total_items for position in selected_positions):
+                raise ConfigError(
+                    f'--tracks {tracks_spec!r} matched no Spotify playlist items '
+                    f'(available: 1-{playlist.total_items})',
+                    tracks=tracks_spec,
+                    total=playlist.total_items,
+                )
+            tracks_to_match = tuple(
+                track for track in tracks_to_match if track.position in selected_positions
+            )
+            unavailable_items = tuple(
+                item for item in unavailable_items
+                if item.get('position') in selected_positions
+            )
+        if tracks_to_match and developer_token is None:
+            developer_token = scrape_developer_token(runtime.http)
+        matches = (
+            match_spotify_tracks(http, tracks_to_match, market.lower(), developer_token)
+            if tracks_to_match and developer_token
+            else ()
+        )
+        matched_count = 0
+        for match in matches:
+            track = match.spotify_track
+            if match.apple_track is not None:
+                expanded.append(
+                    f'https://music.apple.com/{market.lower()}/song/{match.apple_track.adam_id}'
+                )
+                matched_count += 1
+                continue
+            reason = (
+                'ambiguous Apple Music matches'
+                if match.status == 'ambiguous'
+                else 'no confident Apple Music match'
+            )
+            failures.append({
+                'url': url,
+                'title': track.title or 'Unknown Spotify track',
+                'spotify_position': track.position,
+                'spotify_artists': list(track.artists),
+                'candidate_adam_ids': list(match.candidate_ids),
+                'error_type': 'SpotifyMatchError',
+                'error': f'playlist item {track.position}: {reason}',
+            })
+        for unavailable in unavailable_items:
+            failures.append({
+                'url': url,
+                'title': str(unavailable.get('title') or 'Unavailable Spotify item'),
+                'spotify_position': unavailable.get('position'),
+                'error_type': 'SpotifyItemError',
+                'error': (
+                    f"playlist item {unavailable.get('position')}: "
+                    f"{unavailable.get('reason') or 'unavailable playlist item'}"
+                ),
+            })
+        if playlist.total_items == 0:
+            failures.append({
+                'url': url,
+                'title': playlist.title,
+                'error_type': 'SpotifyPlaylistError',
+                'error': 'playlist is empty',
+            })
+        playlists.append({
+            'url': url,
+            'playlist_id': playlist.playlist_id,
+            'title': playlist.title,
+            'total_items': playlist.total_items,
+            'matched_count': matched_count,
+            'unmatched_count': len(matches) - matched_count + len(unavailable_items),
+        })
+    return expanded, playlists, failures
 
 
 def _run(args) -> int:
@@ -1361,20 +1537,54 @@ def _run(args) -> int:
         kwargs['duration'] = validate_radio_duration(args.duration)
     if getattr(args, 'limit', None) is not None:
         kwargs['track_limit'] = validate_radio_track_limit(args.limit)
+
+    urls, spotify_playlists, spotify_failures = _expand_spotify_playlists(runtime, urls, args)
+    has_spotify_playlists = bool(spotify_playlists)
+    if not urls:
+        if not spotify_failures:
+            raise PlaylistError('Spotify playlist contains no downloadable songs')
+        summary = {
+            'mode': 'batch',
+            'quality': args.quality,
+            'output_dir': args.out or 'downloads',
+            'total': len(spotify_failures),
+            'succeeded_count': 0,
+            'skipped_count': 0,
+            'failed_count': len(spotify_failures),
+            'succeeded': [],
+            'skipped': [],
+            'failed': spotify_failures,
+            'spotify_playlists': spotify_playlists,
+        }
+        emit_action_output(args, summary, _format_run_summary(summary))
+        return 1
+
     if getattr(args, 'list_variants', False) or getattr(args, 'dry_run', False):
         return _run_inspect(
             args,
             runtime,
             urls=urls,
-            batch_mode=bool(batch_file or len(urls) > 1),
+            batch_mode=bool(batch_file or len(urls) > 1 or has_spotify_playlists),
             store_state=store_state,
             kwargs=kwargs,
             list_variants=bool(getattr(args, 'list_variants', False)),
+            spotify_playlists=spotify_playlists,
+            extra_failed=spotify_failures,
         )
-    if batch_file or len(urls) > 1:
+    if batch_file or len(urls) > 1 or has_spotify_playlists:
         summary = runtime.run_batch(urls, args.quality, args.out, **kwargs)
     else:
         summary = runtime.run(urls[0], args.quality, args.out, **kwargs)
+    if spotify_playlists and isinstance(summary, dict):
+        summary['spotify_playlists'] = spotify_playlists
+        if spotify_failures:
+            existing_failed = summary.get('failed')
+            if not isinstance(existing_failed, list):
+                existing_failed = []
+            summary['failed'] = [*existing_failed, *spotify_failures]
+            summary['failed_count'] = int(summary.get('failed_count', 0) or 0) + len(spotify_failures)
+            if 'total' in summary:
+                summary['total'] = int(summary.get('total', 0) or 0) + len(spotify_failures)
     fps_cert = summary.get('fps_cert') if isinstance(summary, dict) else None
     if isinstance(fps_cert, dict) and not getattr(runtime, '_fps_cert_logged', False):
         cert_source = fps_cert.get('source')
@@ -1621,7 +1831,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     login.add_argument("--email", required=True, help="Account email address.")
     login.add_argument("--password-file", help="Path to a file containing the account password.")
     login.add_argument("--two-factor", help="2FA code source (file:<path> or cmd:<command>).")
-    login.add_argument("--state", default=str(DEFAULT_STATE), help="Account state directory (default: state).")
+    login.add_argument("--state", default=str(DEFAULT_STATE), help=f"Account state directory (default: {DEFAULT_STATE}).")
     login.add_argument(
         "--store-state",
         default=None,
@@ -1640,6 +1850,11 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     run = sub.add_parser("run", help="Resolve song/album/playlist links, acquire keys, and decrypt.")
     run.add_argument("urls", nargs="*", metavar="URL", help="One or more media link URLs (song, album, playlist, or video).")
     run.add_argument("--batch-file", default=None, help="Path to a text file with one URL per line (# comments and blank lines ignored).")
+    run.add_argument(
+        "--spotify-market",
+        default=os.environ.get('SPOTIFY_MARKET', 'US'),
+        help="Apple Music storefront for matching (default: SPOTIFY_MARKET or US; also used as Spotify API market without td_spotdl).",
+    )
     run.add_argument("--tracks", default=None, help="1-based track selection for albums/playlists (e.g. 1,3,5-7).")
     run.add_argument("--quality", type=_quality_arg, default="alac", help="Preferred audio quality: %s, or an HLS audio group id (e.g. audio-alac-stereo-192000-24, audio-HE-stereo-64); default: alac." % ", ".join(SUPPORTED_QUALITIES))
     run.add_argument("--quality-priority", default=None, help="Comma-separated codec fallback chain tried when the requested --quality is unavailable (e.g. 'alac,aac').")
@@ -1662,7 +1877,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     run.add_argument("--save-playlist", action="store_true", help="Write a playlist.m3u8 listing downloaded tracks into the batch output directory.")
     run.add_argument("--name-template", default=None, help=f"Filename template for directory/batch output (default: {DEFAULT_NAME_TEMPLATE}).")
     run.add_argument("--playlist-name-template", default=None, help=f"Filename template for playlist collections (default: {DEFAULT_PLAYLIST_NAME_TEMPLATE}).")
-    run.add_argument("--dir-template", type=validate_dir_template, default=None, help=f"Subdirectory template for album/artist/single-track directory output (default: {DEFAULT_DIR_TEMPLATE}).")
+    run.add_argument("--dir-template", type=validate_dir_template, default=None, help=f"Subdirectory template for album/artist output (albums default flat; artists: {DEFAULT_DIR_TEMPLATE}).")
     run.add_argument("--playlist-dir-template", type=validate_dir_template, default=None, help=f"Subdirectory template for playlist collections (default: {DEFAULT_PLAYLIST_DIR_TEMPLATE}).")
     run.add_argument("--disc-dir-template", type=validate_disc_dir_template, default=None, help="Optional multi-disc subfolder template inserted when disc_total > 1 (e.g. 'CD{disc}', 'Disc {disc}').")
     run.add_argument("--explicit-tag", type=_template_tag_arg("--explicit-tag"), default=None, help=f"Badge text for Explicit releases/tracks in {{tag}} templates (default: {DEFAULT_EXPLICIT_TAG!r}; pass '' to disable).")
@@ -1698,9 +1913,9 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
         default="subplayback",
         help="Playback dispatch source (default: subplayback; music videos prefer enhanced-hls HLS and fall back to Classic).",
     )
-    run.add_argument("-o", "--out", help="Output file path (single track) or directory (album/playlist/batch; default dir: downloads).")
-    run.add_argument("--overwrite", action="store_true", help="Overwrite existing output files instead of refusing.")
-    run.add_argument("--state", default=str(DEFAULT_STATE), help="Account state directory (default: state).")
+    run.add_argument("-o", "--out", help="Output file path (single track) or directory (album/playlist/batch; default: current directory for single tracks and albums, downloads/ for playlists and batches).")
+    run.add_argument("--overwrite", action="store_true", help="Replace existing outputs instead of skipping them.")
+    run.add_argument("--state", default=str(DEFAULT_STATE), help=f"Account state directory (default: {DEFAULT_STATE}).")
     run.add_argument(
         "--store-state",
         default=None,
@@ -1809,7 +2024,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     )
     radio.set_defaults(fetch_lyrics=True)
     radio.add_argument("--no-faststart", action="store_true", help="Disable M4A/MP4 faststart remuxing (moov before mdat).")
-    radio.add_argument("--state", default=str(DEFAULT_STATE), help="Account state directory (default: state).")
+    radio.add_argument("--state", default=str(DEFAULT_STATE), help=f"Account state directory (default: {DEFAULT_STATE}).")
     radio.add_argument("--store-state", default=None, help="Store profile directory (defaults to --state).")
     radio.add_argument("--session", default=None, help="Path to a saved session.json or store.json file.")
     radio.add_argument("--cert", default=None, help="Optional FPS certificate DER file path.")
@@ -1830,7 +2045,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     doctor.add_argument("--net", action="store_true", help="Probe remote endpoints over the network.")
     doctor.add_argument("--proxy", help="HTTP/HTTPS proxy URL.")
     doctor.add_argument("--cacert", help="Custom CA certificate bundle path.")
-    doctor.add_argument("--state", default=str(DEFAULT_STATE), help="Account/store state directory to inspect (default: state).")
+    doctor.add_argument("--state", default=str(DEFAULT_STATE), help=f"Account/store state directory to inspect (default: {DEFAULT_STATE}).")
     doctor.add_argument("--cert", default=None, help="Optional FPS certificate DER path to validate.")
     doctor.add_argument("--selftest", action="store_true", help="Run offline kotone SPC/GUID self-test checks.")
     doctor.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
@@ -1860,7 +2075,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     session_show.add_argument(
         "--state",
         default=str(DEFAULT_STATE),
-        help="State directory containing session.json (default: state).",
+        help=f"State directory containing session.json (default: {DEFAULT_STATE}).",
     )
     session_show.set_defaults(func=_session_show)
 
@@ -1882,7 +2097,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     session_check.add_argument(
         "--state",
         default=str(DEFAULT_STATE),
-        help="State directory containing session.json (default: state).",
+        help=f"State directory containing session.json (default: {DEFAULT_STATE}).",
     )
     session_check.add_argument(
         "--store-state",
@@ -1910,7 +2125,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
         help="Store or show the per-account 384-byte Classic media VM seed.",
     )
     classic_d80.add_argument("--state", default=str(DEFAULT_STATE),
-                             help="Account state directory (default: state).")
+                             help=f"Account state directory (default: {DEFAULT_STATE}).")
     classic_d80.add_argument("--set", dest="set_path", default=None,
                              help="384-byte seed file to install as <state>/media_d80.bin.")
     classic_d80.add_argument("--show", action="store_true",

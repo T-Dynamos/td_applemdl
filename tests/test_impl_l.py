@@ -117,11 +117,11 @@ class PlaylistDirectoryTests(unittest.TestCase):
             Path('downloads') / 'lists' / 'My List',
         )
 
-    def test_album_directory_unaffected(self) -> None:
+    def test_default_album_directory_stays_flat(self) -> None:
         track = _track('1', 'Song', album='Alb', album_artist='AA')
         self.assertEqual(
             _track_output_dir(Path('downloads'), track, 'album', is_default=True),
-            Path('downloads') / 'AA' / 'Alb',
+            Path('downloads'),
         )
 
 

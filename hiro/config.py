@@ -50,6 +50,7 @@ _STRING_KEYS = frozenset({
     "bag_url",
     "start_url",
     "storefront",
+    "spotify_market",
 })
 
 _NON_EMPTY_STRING_KEYS = frozenset({"state"})

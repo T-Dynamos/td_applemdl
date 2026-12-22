@@ -1,6 +1,6 @@
-# Hiro
+# td_applemdl (Hiro)
 
-[![CI](https://github.com/SyngUp/Hiro/actions/workflows/ci.yml/badge.svg)](https://github.com/SyngUp/Hiro/actions/workflows/ci.yml)
+[![CI](https://github.com/T-Dynamos/td_applemdl/actions/workflows/ci.yml/badge.svg)](https://github.com/T-Dynamos/td_applemdl/actions/workflows/ci.yml)
 
 [English](README.md) | 简体中文
 
@@ -18,13 +18,15 @@ Hiro 是一款纯 Python 实现的命令行工具，用于通过 Apple Music 订
 - **直播电台录制**：支持按电台标识符或链接指定录制时长，输出为本地音频文件。
 - **完整元数据与歌词**：自动写入标题、艺人、专辑、曲目编号等标准标签，嵌入封面图像及同步歌词（适用于提供歌词的曲目）。
 - **标准流式封装**：默认对 M4A 输出执行流式优化（faststart），兼容主流本地媒体播放器。
+- **便捷默认设置与重试**：单曲和专辑默认平铺保存到当前目录；已存在的文件会跳过，下载失败的曲目最多尝试三次。
+- **Spotify 歌单导入**：Spotify 歌单链接会自动匹配 Apple Music 曲目，并通过常规批量流程下载。
 
 ## 安装
 
 运行环境要求 Python 3.11 及以上版本。
 
 ```bash
-pip install git+https://github.com/SyngUp/Hiro.git
+pip install git+https://github.com/T-Dynamos/td_applemdl.git
 ```
 
 执行上述命令后，`pip` 将自动解析并安装所需依赖。安装完成后，可通过以下命令验证程序版本与本地运行环境：
@@ -38,7 +40,7 @@ hiro doctor
 
 ## 快速上手
 
-首次使用需依次完成设备身份初始化、账号登录与媒体下载三个步骤。示例均使用默认状态目录 `state/`（可用 `--state` 更改）。
+首次使用需依次完成设备身份初始化、账号登录与媒体下载三个步骤。状态默认保存在 `${XDG_DATA_HOME:-~/.local/share}/hiro/state`（可用 `--state` 更改）。
 
 1. **初始化设备身份**
 
@@ -46,7 +48,7 @@ hiro doctor
    hiro device new --username <email>
    ```
 
-   该命令在默认状态目录 `state/` 中生成本地设备身份文件。同一账号可长期复用同一状态目录，无需重复创建。
+   该命令在默认状态目录中生成本地设备身份文件。同一账号可长期复用同一状态目录，无需重复创建。
 
    > **注意：** 单个账号可关联的设备数量存在上限。若后续出现设备槽位已满的提示，请参阅 [设备槽位管理](#设备槽位管理)。
 
@@ -58,7 +60,7 @@ hiro doctor
 
    - 默认通过终端交互方式输入密码；亦可使用 `--password-file <password-file>` 从文本文件读取密码（文件内仅包含单行密码）。
    - 新设备首次登录通常需要完成双重认证。请按提示输入受信设备接收的 6 位验证码；在自动化场景下，可通过 `--two-factor file:<code-file>` 或 `--two-factor cmd:<command>` 指定验证码来源。
-   - 登录成功后，会话信息默认保存至 `state/session.json`（可通过 `--session-out <path>` 自定义输出路径）。后续执行下载命令时将自动读取并复用该会话，无需重复登录。
+   - 登录成功后，会话信息默认保存至 `<state>/session.json`（可通过 `--session-out <path>` 自定义输出路径）。后续执行下载命令时将自动读取并复用该会话，无需重复登录。
 
 3. **下载媒体**
 
@@ -72,7 +74,7 @@ hiro doctor
 
 ### 专辑与歌单
 
-下载整张专辑或歌单时，指定输出目录路径。专辑默认文件命名为 `{disc}-{track:02d} {title}`；省略 `-o` 时专辑/艺人输出至 `downloads/<album_artist>/<album>/`。歌单默认输出至 `downloads/playlists/<歌单名>/`，命名格式为 `{playlist_index:02d}. {artist} - {title}`（`playlist_index` 为歌单内从 1 开始的位置）；单曲直链保持 `downloads/` 平铺：
+单曲和专辑省略 `-o` 时会平铺保存到当前目录。下载整张歌单时可指定输出目录。专辑默认文件命名为 `{disc}-{track:02d} {title}`。艺人合集默认输出至 `downloads/<album_artist>/<album>/`。歌单默认输出至 `downloads/playlists/<歌单名>/`，命名格式为 `{playlist_index:02d}. {artist} - {title}`（`playlist_index` 为歌单内从 1 开始的位置）：
 
 ```bash
 # 下载整张专辑至指定目录
@@ -82,7 +84,7 @@ hiro run "https://music.apple.com/cn/album/example-album/1440000000" -o <out-dir
 hiro run "<URL>" -o <out-dir>/ --tracks 1,3,5-7
 ```
 
-批量下载期间若个别曲目失败，其余曲目仍会继续执行，任务结束时统一汇总成功与失败条目。
+批量下载期间，已存在的目标文件会自动跳过；每首曲目最多尝试下载三次。若最终仍失败，其余曲目会继续执行，任务结束时统一汇总成功、跳过与失败条目。重新运行同一命令会跳过已完成文件并重试失败曲目。使用 `--overwrite` 可替换已有文件。
 
 ### 多链接与清单文件
 
@@ -94,6 +96,19 @@ hiro run "<URL1>" "<URL2>" "<URL3>" -o <out-dir>/
 # 从清单文件批量读取链接
 hiro run --batch-file <batch-file> -o <out-dir>/
 ```
+
+### Spotify 公开歌单
+
+Hiro 会自动识别 Spotify 歌单链接并匹配 Apple Music（优先 ISRC，其次谨慎匹配标题和艺人）。默认情况下，Hiro 通过 `td_spotdl` 歌单导出工具使用 SpotiRip-Lossless 保存的 Spotify 登录信息，默认路径为 `$XDG_DATA_HOME/spotirip-lossless/credentials.json`（或 `~/.local/share/spotirip-lossless/credentials.json`）：
+
+```bash
+# 请先从 https://github.com/T-Dynamos/td_spotdl 安装支持导出的 td_spotdl。
+hiro run "https://open.spotify.com/playlist/<playlist-id>" --spotify-market US --save-playlist
+```
+
+可通过 `SPOTIRIP_LOSSLESS_BIN` 或 `SPOTIRIP_LOSSLESS_CREDENTIALS` 覆盖工具路径或凭据路径。若没有该工具且默认凭据文件不存在，也可通过环境变量 `SPOTIFY_CLIENT_ID` 和 `SPOTIFY_CLIENT_SECRET` 使用 Spotify 开发者应用凭据；Hiro 不会保存凭据。
+
+`--spotify-market`（或 `SPOTIFY_MARKET`）默认值为 `US`，同时指定 Spotify 市场和 Apple Music storefront。未匹配、存在歧义或不可用的曲目会列为失败；其余曲目仍通过常规批量流程下载，因此重新运行会跳过已完成文件并最多重试失败下载三次。helper 在直接下载 Spotify 曲目时会重试请求并在曲目间暂停；Hiro 导入歌单后的 Apple Music 下载使用 Hiro 的曲目级重试。
 
 ### 音质选项
 
@@ -156,7 +171,7 @@ hiro radio ra.985484943 --limit 5 -o <out-dir>/
 
 ### 输出命名与元数据
 
-批量或目录输出时，可通过 `--name-template` 自定义文件命名格式（默认：`{disc}-{track:02d} {title}`）。可用占位字段包括：`artist`、`title`、`album`、`album_artist`、`track`、`disc`、`year`、`adam_id`、基于实际选中流解析的 `codec`（如 `ALAC`、`Atmos`、`AAC`）与 `quality`（如 `24-bit 96kHz`、`16-bit 44.1kHz`、`256kbps`），以及内容标记 `tag`（自动组合 Apple Digital Master / Explicit / Clean 徽标如 `[M] [E]`、`[E]`、`[C]`，可通过 `--explicit-tag`、`--clean-tag`、`--apple-master-tag` 自定义或置空关闭）。歌单下载则使用 `--playlist-name-template`（默认：`{playlist_index:02d}. {artist} - {title}`，其中 `playlist_index` 为歌单内从 1 开始的位置，另可使用 `playlist`/`playlist_artist`），除非显式指定 `--name-template`。可通过 `--dir-template` 自定义专辑/艺人目录布局（默认：`{album_artist}/{album}`，支持按专辑汇总的 `{codec}`、`{quality}` 与 `{tag}`，同一专辑内音轨位深/采样率或分级不同时仍统一归入单个目录）；歌单存放于 `downloads/playlists/<歌单名>/`，单曲直链保持 `downloads/` 平铺。
+批量或目录输出时，可通过 `--name-template` 自定义文件命名格式（默认：`{disc}-{track:02d} {title}`）。可用占位字段包括：`artist`、`title`、`album`、`album_artist`、`track`、`disc`、`year`、`adam_id`、基于实际选中流解析的 `codec`（如 `ALAC`、`Atmos`、`AAC`）与 `quality`（如 `24-bit 96kHz`、`16-bit 44.1kHz`、`256kbps`），以及内容标记 `tag`（自动组合 Apple Digital Master / Explicit / Clean 徽标如 `[M] [E]`、`[E]`、`[C]`，可通过 `--explicit-tag`、`--clean-tag`、`--apple-master-tag` 自定义或置空关闭）。歌单下载则使用 `--playlist-name-template`（默认：`{playlist_index:02d}. {artist} - {title}`，其中 `playlist_index` 为歌单内从 1 开始的位置，另可使用 `playlist`/`playlist_artist`），除非显式指定 `--name-template`。可通过 `--dir-template` 自定义专辑/艺人目录布局（默认：`{album_artist}/{album}`，支持按专辑汇总的 `{codec}`、`{quality}` 与 `{tag}`，同一专辑内音轨位深/采样率或分级不同时仍统一归入单个目录）；歌单存放于 `downloads/playlists/<歌单名>/`，单曲和专辑默认平铺保存到当前目录。
 
 ```bash
 hiro run "<URL>" -o <out-dir>/ --name-template "{track:02d} - {title}"
@@ -212,13 +227,13 @@ hiro run "<URL>" -o <out-dir>/ --dry-run
 | 选项 | 说明 |
 |---|---|
 | `-o, --out <path>` | 单曲输出文件路径，或专辑/歌单/批量输出目录（默认目录：`downloads`） |
-| `--dir-template <tmpl>` | 专辑/艺人/单曲目录输出的子目录模板（默认：`{album_artist}/{album}`） |
+| `--dir-template <tmpl>` | 专辑/艺人输出的可选子目录模板（专辑默认平铺；艺人默认：`{album_artist}/{album}`） |
 | `--playlist-dir-template <tmpl>` | 歌单独立的子目录模板（默认：`playlists/{playlist}`） |
 | `--disc-dir-template <tmpl>` | 多碟专辑（`disc_total > 1`）可选子目录模板（如 `CD{disc}`、`Disc {disc}`） |
 | `--name-template <tmpl>` | 专辑/艺人/单曲文件名模板（默认：`{disc}-{track:02d} {title}`） |
 | `--playlist-name-template <tmpl>` | 歌单曲目文件名模板（默认：`{playlist_index:02d}. {artist} - {title}`） |
 | `--explicit-tag <text>` / `--clean-tag <text>` / `--apple-master-tag <text>` | 自定义 `{tag}` 中的 Explicit（`[E]`）、Clean（`[C]`）与 Apple Digital Master（`[M]`）标记文本；传入 `""` 可单独禁用 |
-| `--overwrite` | 覆盖已存在的输出文件（默认拒绝覆盖） |
+| `--overwrite` | 替换已存在的输出文件（默认跳过已有文件） |
 | `--concurrency <N>` | 单曲分段下载并发数，取值范围 `1`–`8`（默认：`4`） |
 | `--song-concurrency <N>` | 单个专辑、歌单或艺人链接及多链接批量下载时的并发曲目数，取值范围 `1`–`8`（默认 `4`）。设为 `1` 时逐首下载，开启 `--lease` 时始终逐首下载。按 Ctrl+C 后不再启动新曲目，等待正在下载的曲目结束。 |
 | `--no-alac-repair` | 跳过无损曲目下载后的 ALAC 受损帧自动扫描、修复及受损轨道 `----:com.apple.iTunes:AlacBroken` 标签写入 |
@@ -335,7 +350,7 @@ hiro doctor --net --proxy http://127.0.0.1:7890
 - **请求或下载出现 TLS 证书错误**：参阅 [网络配置](#网络配置)，先执行 `hiro doctor --net` 定位连通性及证书问题，并按需通过 `--cacert <ca-bundle>` 指定根证书。
 - **会话过期**：重新执行 `hiro login` 刷新本地会话，或在执行 `hiro run` / `hiro radio` 时附加 `--relogin --email <email> --password-file <password-file>` 自动重新登录。
 - **批量任务中部分曲目失败**：批量下载不会因单曲异常而中断整批任务，结束时将汇总各曲目的执行状态；排查具体曲目时可附加 `-v` 查看详细日志。
-- **提示输出文件已存在**：工具默认拒绝覆盖已有文件以避免数据误删；确认替换时请附加 `--overwrite`。
+- **提示输出文件已存在**：`hiro run` 默认跳过已有媒体文件；需要替换时请附加 `--overwrite`。
 
 ## 命令参考
 

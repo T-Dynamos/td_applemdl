@@ -96,10 +96,10 @@ class OutputDirectoryTests(unittest.TestCase):
             finally:
                 os.chdir(previous)
 
-    def test_single_default_song_is_flat_downloads(self) -> None:
-        self.assertEqual(_resolve_single_output(None, '123', 'song'), Path('downloads') / '123.m4a')
+    def test_single_default_song_is_flat_in_current_directory(self) -> None:
+        self.assertEqual(_resolve_single_output(None, '123', 'song'), Path('.') / '123.m4a')
 
-    def test_single_default_video_uses_mv_videos(self) -> None:
+    def test_single_default_video_uses_downloads_mv_videos(self) -> None:
         self.assertEqual(
             _resolve_single_output(None, '123', VIDEO_KIND),
             Path('downloads') / 'music-videos' / '123.mp4',
@@ -109,7 +109,7 @@ class OutputDirectoryTests(unittest.TestCase):
         track = CatalogTrack(adam_id='1', album='Best Album', album_artist='Band X')
         self.assertEqual(
             _track_output_dir(Path('downloads'), track, 'album', is_default=True),
-            Path('downloads') / 'Band X' / 'Best Album',
+            Path('downloads'),
         )
         self.assertEqual(
             _track_output_dir(Path('downloads'), track, 'album', is_default=False),
@@ -220,7 +220,7 @@ class DefaultLayoutAndNamingRegressionTests(unittest.TestCase):
                             rt.run(url, 'alac', None)
                     finally:
                         os.chdir(prev)
-                self.assertEqual(captured, [Path('downloads') / '1-03 Morning Light.m4a'])
+                self.assertEqual(captured, [Path('1-03 Morning Light.m4a')])
 
     def test_artist_collection_uses_per_album_subdirs_without_cross_dir_collision(self) -> None:
         captured: list[Path] = []
@@ -260,7 +260,7 @@ class DefaultLayoutAndNamingRegressionTests(unittest.TestCase):
             ],
         )
 
-    def test_cli_config_out_preserves_default_dir_layout_until_explicit_o(self) -> None:
+    def test_album_default_layout_is_flat_for_default_and_configured_output(self) -> None:
         album_col = CatalogCollection(
             kind='album', resource_id='9000', storefront='cn', title='Best Album',
             tracks=(
@@ -269,17 +269,19 @@ class DefaultLayoutAndNamingRegressionTests(unittest.TestCase):
             source='amp-catalog',
         )
         cases = (
-            ('config_out_no_cli_o', ['run', 'https://music.apple.com/cn/album/best/9000'], Path('downloads') / 'Band X' / 'Best Album' / '1-01 Song One.m4a'),
-            ('explicit_cli_o_flat', ['run', 'https://music.apple.com/cn/album/best/9000', '-o', 'custom/'], Path('custom') / '1-01 Song One.m4a'),
-            ('explicit_cli_o_with_dir_template', ['run', 'https://music.apple.com/cn/album/best/9000', '-o', 'custom/', '--dir-template', '{album_artist}/{album}'], Path('custom') / 'Band X' / 'Best Album' / '1-01 Song One.m4a'),
+            ('default_current_dir', ['run', 'https://music.apple.com/cn/album/best/9000'], Path('1-01 Song One.m4a'), None),
+            ('config_out_no_cli_o', ['run', 'https://music.apple.com/cn/album/best/9000'], Path('downloads') / '1-01 Song One.m4a', 'out = "downloads/"\n'),
+            ('explicit_cli_o_flat', ['run', 'https://music.apple.com/cn/album/best/9000', '-o', 'custom/'], Path('custom') / '1-01 Song One.m4a', 'out = "downloads/"\n'),
+            ('explicit_cli_o_with_dir_template', ['run', 'https://music.apple.com/cn/album/best/9000', '-o', 'custom/', '--dir-template', '{album_artist}/{album}'], Path('custom') / 'Band X' / 'Best Album' / '1-01 Song One.m4a', 'out = "downloads/"\n'),
         )
-        for label, argv, expected in cases:
+        for label, argv, expected, config_text in cases:
             with self.subTest(case=label):
                 captured: list[Path] = []
                 rt = object.__new__(Runtime)
                 with tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
-                    (root / 'hiro.toml').write_text('out = "downloads/"\n', encoding='utf-8')
+                    if config_text is not None:
+                        (root / 'hiro.toml').write_text(config_text, encoding='utf-8')
                     prev = os.getcwd()
                     os.chdir(root)
                     try:
@@ -301,6 +303,34 @@ class DefaultLayoutAndNamingRegressionTests(unittest.TestCase):
                         os.chdir(prev)
                 self.assertEqual(rc, 0)
                 self.assertEqual(captured, [expected])
+
+    def test_single_default_output_is_current_directory(self) -> None:
+        captured: list[Path] = []
+        rt = object.__new__(Runtime)
+        track = CatalogTrack(adam_id='123', title='Song One', artist='Band X')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            previous = os.getcwd()
+            os.chdir(root)
+            try:
+                def fake_exec(ctx, **kwargs):
+                    captured.append(Path(kwargs['target']))
+                    return self._fake_result(kwargs['target'])
+                with patch.object(Runtime, 'create', return_value=rt), \
+                     patch.object(rt, '_prepare_run_context', side_effect=lambda **kw: self._ctx()), \
+                     patch.object(rt, '_run_subscription_precheck', lambda c: None), \
+                     patch.object(rt, '_ensure_run_certificate', lambda c: (None, None)), \
+                     patch.object(rt, '_start_lease', lambda c: None), \
+                     patch.object(rt, '_renew_lease_if_needed', lambda c: None), \
+                     patch.object(rt, '_stop_lease', lambda c: None), \
+                     patch.object(rt, '_resolve_song_meta', lambda *args: track), \
+                     patch.object(rt, '_execute_track_with_fallback', fake_exec), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    rc = cli.main(['run', 'https://music.apple.com/cn/song/example/123'])
+            finally:
+                os.chdir(previous)
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured, [Path('Song One.m4a')])
 
     def test_run_batch_playlist_index_starts_at_one_and_album_query_stays_flat(self) -> None:
         captured: list[Path] = []
@@ -355,8 +385,8 @@ class DefaultLayoutAndNamingRegressionTests(unittest.TestCase):
         self.assertEqual(
             captured,
             [
-                Path('downloads') / 'Band' / 'Album A' / '1-01 A1.m4a',
-                Path('downloads') / 'Band' / 'Album A' / '1-02 A2.m4a',
+                Path('downloads') / '1-01 A1.m4a',
+                Path('downloads') / '1-02 A2.m4a',
                 Path('downloads') / 'playlists' / 'My List' / '01. Singer - P1.m4a',
                 Path('downloads') / '1-04 Single Track.m4a',
             ],
@@ -390,15 +420,15 @@ class DefaultLayoutAndNamingRegressionTests(unittest.TestCase):
         song_payload = json.loads(out_song.getvalue())
         self.assertEqual(
             Path(album_payload['tracks'][0]['output']),
-            Path('downloads') / 'Demo Artist' / 'Demo Album' / '1-01 First Song.m4a',
+            Path('downloads') / '1-01 First Song.m4a',
         )
         self.assertEqual(
             Path(album_payload['output_dir']),
-            Path('downloads') / 'Demo Artist' / 'Demo Album',
+            Path('downloads'),
         )
         self.assertEqual(
             Path(song_payload['tracks'][0]['output']),
-            Path('downloads') / '1-01 Track 1234.m4a',
+            Path('1-01 Track 1234.m4a'),
         )
 
 
@@ -411,7 +441,7 @@ class ExtendedTemplatesAndConfigTests(unittest.TestCase):
         self.assertEqual(run_vals['out'], 'downloads')
         self.assertEqual(run_vals['quality'], 'alac')
         self.assertEqual(run_vals['quality_priority'], ('alac', 'aac'))
-        self.assertEqual(run_vals['dir_template'], '{album_artist}/{album}')
+        self.assertNotIn('dir_template', run_vals)
         self.assertEqual(run_vals['playlist_dir_template'], 'playlists/{playlist}')
         self.assertEqual(run_vals['disc_dir_template'], '')
         self.assertEqual(run_vals['explicit_tag'], '[E]')
@@ -527,14 +557,14 @@ class ExtendedTemplatesAndConfigTests(unittest.TestCase):
                 Path('downloads'), single_disc, 'album', is_default=True,
                 disc_dir_template='CD{disc}',
             ),
-            Path('downloads') / 'Band' / 'Alb',
+            Path('downloads'),
         )
         self.assertEqual(
             _track_output_dir(
                 Path('downloads'), multi_disc, 'album', is_default=True,
                 disc_dir_template='CD{disc}',
             ),
-            Path('downloads') / 'Band' / 'Alb' / 'CD2',
+            Path('downloads') / 'CD2',
         )
         self.assertEqual(
             _track_output_dir(
@@ -562,7 +592,7 @@ class ExtendedTemplatesAndConfigTests(unittest.TestCase):
                 dir_template='{album_artist}/{year} - {album}',
                 disc_dir_template='CD{disc}',
             ),
-            Path('downloads') / 'Penthouse' / '2026 - Neon Garden' / 'CD2' / '2-01 Dear Cupid.m4a',
+            Path('Penthouse') / '2026 - Neon Garden' / 'CD2' / '2-01 Dear Cupid.m4a',
         )
         # Config-sourced `out = "downloads"` without trailing slash is treated as a directory.
         with tempfile.TemporaryDirectory() as tmp:
@@ -667,7 +697,7 @@ class ExtendedTemplatesAndConfigTests(unittest.TestCase):
                 dir_template='{album_artist}/{album} [{quality}]',
                 codec='AAC', quality='256kbps',
             ),
-            Path('downloads') / 'Band X' / 'Best Album [256kbps]' / '1-01 Song One [AAC].m4a',
+            Path('Band X') / 'Best Album [256kbps]' / '1-01 Song One [AAC].m4a',
         )
 
     def test_content_tag_placeholder_album_vs_track_and_config_overrides(self) -> None:

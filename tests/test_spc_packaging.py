@@ -49,9 +49,9 @@ class PackagingMetadataTests(unittest.TestCase):
         self.assertTrue(project.get('keywords'))
         self.assertTrue(project.get('classifiers'))
         urls = project.get('urls', {})
-        self.assertEqual(urls.get('Homepage'), 'https://github.com/SyngUp/Hiro')
-        self.assertEqual(urls.get('Repository'), 'https://github.com/SyngUp/Hiro.git')
-        self.assertEqual(urls.get('Issues'), 'https://github.com/SyngUp/Hiro/issues')
+        self.assertEqual(urls.get('Homepage'), 'https://github.com/T-Dynamos/td_applemdl')
+        self.assertEqual(urls.get('Repository'), 'https://github.com/T-Dynamos/td_applemdl.git')
+        self.assertEqual(urls.get('Issues'), 'https://github.com/T-Dynamos/td_applemdl/issues')
 
 
 def _make_test_rsa2048_cert_der() -> bytes:

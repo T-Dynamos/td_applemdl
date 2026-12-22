@@ -82,6 +82,7 @@ COVERED_MODULES: tuple[str, ...] = (
     "hiro/sbsync.py",
     "hiro/session.py",
     "hiro/spc.py",
+    "hiro/spotify.py",
     "hiro/subplayback.py",
     "hiro/tokens.py",
     "hiro/urls.py",

@@ -39,9 +39,9 @@ dev = ["build>=1.0", "mypy>=1.8", "truststore>=0.10"]
 hiro = "hiro.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/SyngUp/Hiro"
-Repository = "https://github.com/SyngUp/Hiro.git"
-Issues = "https://github.com/SyngUp/Hiro/issues"
+Homepage = "https://github.com/T-Dynamos/td_applemdl"
+Repository = "https://github.com/T-Dynamos/td_applemdl.git"
+Issues = "https://github.com/T-Dynamos/td_applemdl/issues"
 
 [tool.setuptools.packages.find]
 where = ["."]

@@ -8,17 +8,22 @@
 #   Key names accept either snake_case or kebab-case (e.g. dir_template or dir-template).
 
 [defaults]
-# Account state directory (device identity + session.json)
-state = "state"
+# Account state directory (default: ${XDG_DATA_HOME:-~/.local/share}/hiro/state)
+# Omit this setting to use the default, or set a custom path.
+# state = "/path/to/hiro-state"
 # Optional separate store profile directory (defaults to `state`)
 # store_state = "state"
 # Optional explicit session.json path
-# session = "state/session.json"
+# session = "/path/to/hiro-state/session.json"
 
 # Output root directory (used for albums, playlists, batches, and single tracks)
 out = "downloads"
 
 [run]
+# Spotify playlist country and Apple Music storefront used for matching.
+# Spotify API credentials must be supplied via SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET.
+# spotify_market = "US"
+
 # Preferred audio quality:
 #   alac | hi-res | atmos | aac | aac-binaural | aac-downmix | aac-legacy | he-aac | auto
 #   or an exact HLS audio GROUP-ID such as "audio-alac-stereo-192000-24"
@@ -66,7 +71,8 @@ video_quality = "best"
 #   "{album_artist}/{year} - {album}"
 #   "{album_artist}/{year} - {album} {tag} [{codec} {quality}]"
 #   "{album_artist}/{year} - {album} [{label}]"
-dir_template = "{album_artist}/{album}"
+# Albums are flat by default; uncomment to add album folders.
+# dir_template = "{album_artist}/{album}"
 
 # Independent subdirectory template for playlist collections (keeps playlists separate from `dir_template`):
 playlist_dir_template = "playlists/{playlist}"

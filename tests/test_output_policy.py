@@ -110,6 +110,21 @@ class OutputPolicyTests(unittest.TestCase):
         self.assertNotIn("supersecret123", text)
         self.assertIn(REDACTED, text)
 
+    def test_run_summary_reports_skipped_existing_outputs(self) -> None:
+        summary = {
+            "mode": "batch",
+            "total": 1,
+            "succeeded_count": 0,
+            "skipped_count": 1,
+            "failed_count": 0,
+            "succeeded": [],
+            "skipped": [{"title": "Already here", "output": "out/already.m4a"}],
+            "failed": [],
+        }
+        text = cli._format_run_summary(summary)
+        self.assertIn("0/1 succeeded, 1 skipped, 0 failed", text)
+        self.assertIn("skipped: Already here: output already exists", text)
+
     def test_login_summary_omits_credentials_and_includes_guid_shape(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

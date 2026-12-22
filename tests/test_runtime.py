@@ -614,7 +614,8 @@ class RuntimeTests(unittest.TestCase):
         missing_explicit = Path(self.folder.name) / 'does_not_exist.der'
         with self.assertRaises(ConfigError) as ctx:
             runtime.run(
-                'https://music.apple.com/us/song/x/1234', 'alac', str(out),
+                'https://music.apple.com/us/song/x/1234', 'alac',
+                str(Path(self.folder.name) / 'out-missing-cert.mp4'),
                 cert_path=missing_explicit,
             )
         self.assertIn('--cert', str(ctx.exception))
